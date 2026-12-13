@@ -1,0 +1,16 @@
+<Solution>
+  <Project Path="src/DeviceHub.ModuleSdk/DeviceHub.ModuleSdk.csproj" />
+  <Project Path="src/DeviceHub.Core/DeviceHub.Core.csproj" />
+  <Project Path="src/DeviceHub.ModuleHost/DeviceHub.ModuleHost.csproj" />
+  <Project Path="src/DeviceHub.UsbXpressHost/DeviceHub.UsbXpressHost.csproj" />
+  <Project Path="src/DeviceHub.SystemHost/DeviceHub.SystemHost.csproj" />
+  <Project Path="src/DeviceHub.App/DeviceHub.App.csproj" />
+  <Project Path="src/modules/logitech.g604/DeviceHub.Modules.G604.csproj" />
+  <Project Path="src/modules/corsair.void-pro/DeviceHub.Modules.VoidPro.csproj" />
+  <Project Path="src/modules/standard.keyboard/DeviceHub.Modules.StandardKeyboard.csproj" />
+  <Project Path="src/modules/evga.clc/DeviceHub.Modules.EvgaClc.csproj" />
+  <Project Path="src/modules/asus.tuf-gpu/DeviceHub.Modules.AsusTufGpu.csproj" />
+  <Project Path="src/modules/common.system/DeviceHub.Modules.System.csproj" />
+  <Project Path="src/modules/asus.monitor/DeviceHub.Modules.AsusMonitor.csproj" />
+  <Project Path="tests/DeviceHub.Core.Tests/DeviceHub.Core.Tests.csproj" />
+</Solution>

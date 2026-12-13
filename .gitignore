@@ -1,0 +1,87 @@
+bin/
+obj/
+.vs/
+*.user
+TestResults/
+keys/*.key
+*.private
+artifacts/
+
+# Local test data
+test-data/
+testdata/
+test_data/
+TestData/
+Test-Data/
+
+# Plans
+plans/
+Plans/
+plan/
+Plan/
+*.plan.md
+.cursor/plans/
+
+# Secrets and machine-local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+keys/
+credentials.json
+credentials.*.json
+credentials/
+secrets.json
+secrets.*.json
+token.json
+tokens.json
+*.token
+*.local.json
+*.Local.json
+
+# Dependency installs, build outputs, caches, coverage, logs
+publish/
+*.nupkg
+*.snupkg
+*.binlog
+[Cc]overage/
+*.coverage
+*.coveragexml
+coverage*.json
+*.log
+logs/
+Logs/
+Saved/
+tmp/
+temp/
+*.tmp
+launch_ts.txt
+
+# Local dumps and generated databases
+*.etl
+*.pcap
+*.pcapng
+*.dmp
+*.db
+*.sqlite
+*.sqlite3
+
+# OS junk
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+# IDE machine state (shared project config stays trackable)
+*.suo
+*.userosscache
+*.sln.docstates
+*.rsuser
+.idea/

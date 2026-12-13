@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DeviceHub.Modules.AsusMonitor</AssemblyName>
+    <RootNamespace>DeviceHub.Modules.AsusMonitor</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\DeviceHub.ModuleSdk\DeviceHub.ModuleSdk.csproj" />
+    <Compile Remove="Aura32\**" />
+    <None Include="Aura32\**" />
+  </ItemGroup>
+
+  <Target Name="BuildAura32" AfterTargets="Build">
+    <Exec Command="&quot;$(WINDIR)\Microsoft.NET\Framework\v4.0.30319\csc.exe&quot; /nologo /platform:x86 /out:&quot;$(TargetDir)DeviceHub.Aura32.exe&quot; &quot;$(MSBuildThisFileDirectory)Aura32\Program.cs&quot;" />
+  </Target>
+
+</Project>

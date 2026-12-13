@@ -1,0 +1,64 @@
+﻿<Window x:Class="DeviceHub.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="DeviceHub" Height="760" Width="1100" MinHeight="560" MinWidth="760"
+        Icon="pack://application:,,,/Assets/devicehub.ico"
+        WindowStyle="None" ResizeMode="CanResize"
+        Background="{DynamicResource Bg}"
+        WindowStartupLocation="CenterScreen">
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
+    </shell:WindowChrome.WindowChrome>
+    <Grid>
+    <DockPanel>
+        <Border x:Name="TitleBar" DockPanel.Dock="Top" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="12,8" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+            <Grid Height="40">
+                <TextBlock Text="DeviceHub" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="SettingsButton" Click="Settings_Click" ToolTip="Settings" Width="36" Height="36"
+                            Margin="0" Background="Transparent" BorderThickness="0" Padding="0">
+                        <TextBlock Text="&#xE713;" FontFamily="Segoe MDL2 Assets" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
+                    <Button Click="Minimize_Click" ToolTip="Minimize" Width="36" Height="36" Margin="0" Background="Transparent" BorderThickness="0" Padding="0">
+                        <TextBlock Text="&#xE921;" FontFamily="Segoe MDL2 Assets" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
+                    <Button Click="Maximize_Click" ToolTip="Maximize" Width="36" Height="36" Margin="0" Background="Transparent" BorderThickness="0" Padding="0">
+                        <TextBlock x:Name="WindowMaxIcon" Text="&#xE922;" FontFamily="Segoe MDL2 Assets" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
+                    <Button Click="Close_Click" ToolTip="Close" Width="36" Height="36" Margin="0" Background="Transparent" BorderThickness="0" Padding="0">
+                        <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+        <Border x:Name="BatteryBanner" DockPanel.Dock="Top" Background="{DynamicResource Warn}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="20,12,20,0" Visibility="Collapsed">
+            <DockPanel>
+                <Button x:Name="BatteryBannerClose" DockPanel.Dock="Right" Width="32" Height="32" Margin="12,0,0,0" Padding="0"
+                        Background="Transparent" BorderThickness="0" ToolTip="Dismiss this warning" Click="BatteryBannerClose_Click">
+                    <TextBlock Text="&#xE8BB;" FontFamily="Segoe MDL2 Assets" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Button>
+                <TextBlock x:Name="BatteryBannerText" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center"/>
+            </DockPanel>
+        </Border>
+        <Border x:Name="Banner" DockPanel.Dock="Top" Background="{DynamicResource Warn}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="20,12,20,0" Visibility="Collapsed">
+            <DockPanel>
+                <WrapPanel x:Name="BannerActions" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                <TextBlock x:Name="BannerText" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center"/>
+            </DockPanel>
+        </Border>
+        <Border x:Name="SettingsNav" DockPanel.Dock="Left" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0" Width="200" Padding="10" Visibility="Collapsed">
+            <ListBox x:Name="Nav" SelectionChanged="Nav_SelectionChanged"/>
+        </Border>
+        <Border x:Name="QueueBar" DockPanel.Dock="Bottom" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Padding="20,8" Visibility="Collapsed">
+            <StackPanel x:Name="QueueList"/>
+        </Border>
+        <ScrollViewer x:Name="PageHost" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Background="{DynamicResource Bg}" Padding="20">
+            <ContentControl x:Name="Page" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"/>
+        </ScrollViewer>
+    </DockPanel>
+        <Border x:Name="ApplyStatus" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" IsHitTestVisible="False" Panel.ZIndex="2" Background="{DynamicResource Saved}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="20,0,20,16" Visibility="Collapsed">
+            <TextBlock x:Name="ApplyStatusText" FontSize="14"/>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,145 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DeviceHub.Core\DeviceHub.Core.csproj" />
+    <ProjectReference Include="..\DeviceHub.ModuleSdk\DeviceHub.ModuleSdk.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <RootNamespace>DeviceHub.App</RootNamespace>
+    <AssemblyName>DeviceHub</AssemblyName>
+    <ApplicationIcon>Assets\devicehub.ico</ApplicationIcon>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Speech" Version="9.0.9" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="scripts\Enable-CorsairOutputEffects.ps1">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="scripts\Enable-HeadsetEqualizer.ps1">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Assets\devicehub.ico" />
+    <Resource Include="Assets\g604.jpg" />
+    <Resource Include="Assets\g604-top.png" />
+    <Resource Include="Assets\g604-side.png" />
+    <Resource Include="Assets\void-elite-side.png" />
+    <Resource Include="Assets\void-elite.png" />
+    <Resource Include="Assets\k200.jpg" />
+    <Resource Include="Assets\clc.jpg" />
+    <Resource Include="Assets\clc.png" />
+    <Resource Include="Assets\tuf-5080.png" />
+    <Content Include="Assets\k200.jpg" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\clc.jpg" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\clc.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\tuf-5080.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\g604-top.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\g604-side.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\void-elite-side.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\void-elite.png" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DeviceHub.ModuleHost\DeviceHub.ModuleHost.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\DeviceHub.CodeShell\DeviceHub.CodeShell.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\DeviceHub.SystemHost\DeviceHub.SystemHost.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\modules\logitech.g604\DeviceHub.Modules.G604.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\modules\corsair.void-pro\DeviceHub.Modules.VoidPro.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\modules\standard.keyboard\DeviceHub.Modules.StandardKeyboard.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\modules\evga.clc\DeviceHub.Modules.EvgaClc.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\modules\asus.tuf-gpu\DeviceHub.Modules.AsusTufGpu.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\modules\common.system\DeviceHub.Modules.System.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\modules\asus.monitor\DeviceHub.Modules.AsusMonitor.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+  </ItemGroup>
+  <Target Name="CopyCodeShell" AfterTargets="Build">
+    <PropertyGroup>
+      <_CodeShellDir>$(MSBuildThisFileDirectory)..\DeviceHub.CodeShell\bin\$(Configuration)\net10.0-windows10.0.19041.0\</_CodeShellDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.exe" />
+      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.dll" />
+      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.runtimeconfig.json" />
+      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.deps.json" />
+      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.ModuleSdk.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_CodeShellFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CopySystemHost" AfterTargets="Build">
+    <PropertyGroup>
+      <_SystemHostDir>$(MSBuildThisFileDirectory)..\DeviceHub.SystemHost\bin\$(Configuration)\net10.0-windows10.0.19041.0\</_SystemHostDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.exe" />
+      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.dll" />
+      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.runtimeconfig.json" />
+      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.deps.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_SystemHostFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CopyUsbXpressHost" AfterTargets="Build">
+    <PropertyGroup>
+      <_UsbHostProj>$(MSBuildThisFileDirectory)..\DeviceHub.UsbXpressHost\DeviceHub.UsbXpressHost.csproj</_UsbHostProj>
+      <_UsbHostPub>$(MSBuildThisFileDirectory)..\DeviceHub.UsbXpressHost\bin\$(Configuration)\net8.0-windows\win-x86\publish\DeviceHub.UsbXpressHost.exe</_UsbHostPub>
+    </PropertyGroup>
+    <PropertyGroup>
+      <_DotNetHost>$(DOTNET_HOST_PATH)</_DotNetHost>
+      <_DotNetHost Condition="'$(_DotNetHost)' == ''">$(LOCALAPPDATA)\Microsoft\dotnet\dotnet.exe</_DotNetHost>
+    </PropertyGroup>
+    <Exec Command="&quot;$(_DotNetHost)&quot; publish &quot;$(_UsbHostProj)&quot; -c $(Configuration) --nologo -v q" />
+    <Copy SourceFiles="$(_UsbHostPub)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CopyModuleHost" AfterTargets="Build">
+    <PropertyGroup>
+      <_HostDir>$(MSBuildThisFileDirectory)..\DeviceHub.ModuleHost\bin\$(Configuration)\net10.0-windows10.0.19041.0\</_HostDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.exe" />
+      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.dll" />
+      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.runtimeconfig.json" />
+      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.deps.json" />
+      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleSdk.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_HostFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CopyExclusiveModules" AfterTargets="Build">
+    <PropertyGroup>
+      <_ModRoot>$(MSBuildThisFileDirectory)..\modules\</_ModRoot>
+    </PropertyGroup>
+    <ItemGroup>
+      <_ModDlls Include="$(_ModRoot)*\bin\$(Configuration)\net10.0\DeviceHub.Modules.*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_ModDlls)" DestinationFolder="$(TargetDir)modules" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(_ModRoot)asus.monitor\bin\$(Configuration)\net10.0\DeviceHub.Aura32.exe" DestinationFolder="$(TargetDir)modules" SkipUnchangedFiles="true" Condition="Exists('$(_ModRoot)asus.monitor\bin\$(Configuration)\net10.0\DeviceHub.Aura32.exe')" />
+    <Delete Files="$(TargetDir)DeviceHub.Modules.G604.dll;$(TargetDir)DeviceHub.Modules.VoidPro.dll;$(TargetDir)DeviceHub.Modules.StandardKeyboard.dll;$(TargetDir)DeviceHub.Modules.EvgaClc.dll;$(TargetDir)DeviceHub.Modules.AsusTufGpu.dll;$(TargetDir)DeviceHub.Modules.System.dll;$(TargetDir)DeviceHub.Modules.AsusMonitor.dll" />
+  </Target>
+
+</Project>

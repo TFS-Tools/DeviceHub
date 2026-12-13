@@ -1,0 +1,15 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DeviceHub.Modules.VoidPro</AssemblyName>
+    <RootNamespace>DeviceHub.Modules.VoidPro</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\DeviceHub.ModuleSdk\DeviceHub.ModuleSdk.csproj" />
+  </ItemGroup>
+
+</Project>
