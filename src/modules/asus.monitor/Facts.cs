@@ -22,11 +22,13 @@ public static class MonitorFacts
     public static ModuleCapabilities Capabilities() => new()
     {
         Role = "monitor",
+        Helper = HelperUse.Always, // starts the code shell
         Transport = "monitor",
         ShellWorker = "DeviceHub.Modules.AsusMonitor.DdcWorker",
         NeedsVendorSession = true,
         InterpretsReports = true,
         DefaultSettings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+        OldNames = ["ASUS display"],
         KnownProducts =
         [
             new() { VendorId = VendorId, Name = OfficialXg32, Manufacturer = "ASUS", ModelToken = "XG32UCWMG" },

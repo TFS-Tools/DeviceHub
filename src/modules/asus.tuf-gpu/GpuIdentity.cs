@@ -1,6 +1,7 @@
+using DeviceHub.ModuleSdk;
 using System.Text.RegularExpressions;
 
-namespace DeviceHub.Core;
+namespace DeviceHub.Modules.AsusTufGpu;
 
 public static class GpuIdentity
 {

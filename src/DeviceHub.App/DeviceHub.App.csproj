@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <Using Include="DeviceHub.ModuleSdk" />
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
   </ItemGroup>
@@ -27,7 +28,7 @@
     <PackageReference Include="System.Speech" Version="9.0.9" />
   </ItemGroup>
   <ItemGroup>
-    <Content Include="scripts\Enable-CorsairOutputEffects.ps1">
+    <Content Include="..\modules\corsair.void-pro\scripts\Enable-CorsairOutputEffects.ps1" Link="scripts\Enable-CorsairOutputEffects.ps1">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="scripts\Enable-HeadsetEqualizer.ps1">
@@ -36,23 +37,6 @@
   </ItemGroup>
   <ItemGroup>
     <Resource Include="Assets\devicehub.ico" />
-    <Resource Include="Assets\g604.jpg" />
-    <Resource Include="Assets\g604-top.png" />
-    <Resource Include="Assets\g604-side.png" />
-    <Resource Include="Assets\void-elite-side.png" />
-    <Resource Include="Assets\void-elite.png" />
-    <Resource Include="Assets\k200.jpg" />
-    <Resource Include="Assets\clc.jpg" />
-    <Resource Include="Assets\clc.png" />
-    <Resource Include="Assets\tuf-5080.png" />
-    <Content Include="Assets\k200.jpg" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Assets\clc.jpg" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Assets\clc.png" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Assets\tuf-5080.png" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Assets\g604-top.png" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Assets\g604-side.png" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Assets\void-elite-side.png" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Assets\void-elite.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DeviceHub.ModuleHost\DeviceHub.ModuleHost.csproj" ReferenceOutputAssembly="false" />

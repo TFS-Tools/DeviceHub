@@ -36,7 +36,10 @@ public sealed class ModuleSupervisor : IAsyncDisposable
     public List<LoadedModule> Modules { get; } = [];
     public string? HostError { get; private set; }
 
-    public async Task StartAsync(CancellationToken cancellationToken)
+    private static string InstalledFolder { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeviceHub", "modules");
+
+    public async Task StartAsync(SecuritySettings trust, CancellationToken cancellationToken)
     {
         var identity = WindowsIdentity.GetCurrent();
         var security = new PipeSecurity();
@@ -98,6 +101,8 @@ public sealed class ModuleSupervisor : IAsyncDisposable
 
         foreach (var path in ModulePathPolicy.LocalModulePaths())
             await LoadAsync(path, external: false, signatureStatus: "exclusive", cancellationToken).ConfigureAwait(false);
+        foreach (var (path, trusted) in PackageVerifier.Installed(InstalledFolder, trust.Keys(), trust.DeveloperMode))
+            await LoadAsync(path, external: true, trusted ? "signed" : "developer", cancellationToken).ConfigureAwait(false);
 
         Serilog.Log.Information("Module host connected. {Count} modules loaded.", Modules.Count);
     }
@@ -111,10 +116,12 @@ public sealed class ModuleSupervisor : IAsyncDisposable
             return null;
         }
 
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeviceHub", "modules", verified.Manifest.ModuleId);
+        var root = Path.Combine(InstalledFolder, verified.Manifest.ModuleId);
         Directory.CreateDirectory(root);
         var dllPath = Path.Combine(root, verified.Manifest.AssemblyFile);
         await File.WriteAllBytesAsync(dllPath, verified.Assembly, cancellationToken).ConfigureAwait(false);
+        // The code shell checks the signature itself before it runs the module elevated.
+        File.Copy(packagePath, dllPath + ".dhub", overwrite: true);
         File.WriteAllText(Path.Combine(root, "manifest.json"), HubJson.Serialize(verified.Manifest));
         var status = verified.SignatureTrusted ? "signed" : "developer";
         return await LoadAsync(dllPath, external: true, status, cancellationToken).ConfigureAwait(false);
@@ -141,8 +148,10 @@ public sealed class ModuleSupervisor : IAsyncDisposable
                 Type = type,
                 ModuleId = moduleId,
                 Context = context,
-            }), cancellationToken).ConfigureAwait(false);
-            var reply = await ReadAsync(cancellationToken).ConfigureAwait(false);
+            }), CancellationToken.None).ConfigureAwait(false);
+            // Never stop between a request and its reply: the next call would read
+            // this one's answer. On exit that call gives the mouse its buttons back.
+            var reply = await ReadAsync(CancellationToken.None).ConfigureAwait(false);
             if (reply is null || reply.Id != id)
                 return new ModuleTurn { Failed = true, Error = "Module host reply did not match the request." };
             if (!string.IsNullOrEmpty(reply.Error))
@@ -341,12 +350,12 @@ public static class ModuleDiscovery
 {
     public static LoadedModule? Match(IEnumerable<LoadedModule> modules, PhysicalHidDevice device, bool includeHidden = false)
     {
-        if (!includeHidden && DeviceNaming.IsVendorVirtualHid(device.VendorId, device.ProductId, device.Product, device.BusReportedName))
-            return null;
         LoadedModule? best = null;
         var bestPriority = int.MinValue;
         foreach (var module in modules)
         {
+            if (!includeHidden && module.IsVirtual(device))
+                return null;
             foreach (var rule in module.MatchRules)
             {
                 if (!RuleMatches(rule, device))

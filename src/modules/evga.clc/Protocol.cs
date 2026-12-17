@@ -36,7 +36,7 @@ public static class AsetekProtocol
 
     public static byte[] FanProfileCommand(IReadOnlyList<(int Temp, int Duty)> points)
     {
-        var adjusted = PrepareProfile(points);
+        var adjusted = WithCritical(PrepareProfile(points));
         var packet = new byte[2 + ProfilePoints * 2];
         packet[0] = FanProfile;
         packet[1] = 0;
@@ -52,8 +52,26 @@ public static class AsetekProtocol
     public static byte[] FlatFanCommand(int percent)
     {
         var duty = Math.Clamp(percent, ClcFacts.FanMin, ClcFacts.FanMax);
-        return FanProfileCommand([(20, duty), (30, duty), (40, duty), (50, duty), (60, duty), (70, duty)]);
+        return FanProfileCommand([(20, duty), (30, duty), (40, duty), (50, duty), (CriticalTemp - 1, duty)]);
     }
+
+    // The cooler follows this curve on its own, also without DeviceHub. Whatever the
+    // user drew, the fans run at full speed once the liquid is critical.
+    private static List<(int Temp, int Duty)> WithCritical(List<(int Temp, int Duty)> points)
+    {
+        var list = points.Where(point => point.Temp < CriticalTemp).ToList();
+        if (list.Count == 0)
+            list.Add((CriticalTemp - 1, points[0].Duty));
+        if (list.Count == ProfilePoints)
+            list.RemoveAt(Enumerable.Range(1, ProfilePoints - 2).MinBy(i => OffLine(list[i - 1], list[i], list[i + 1])));
+        for (var temp = CriticalTemp; list.Count < ProfilePoints; temp += 5)
+            list.Add((temp, ClcFacts.FanMax));
+        return list;
+    }
+
+    // How far a point is from the straight line between its neighbours.
+    private static double OffLine((int Temp, int Duty) left, (int Temp, int Duty) point, (int Temp, int Duty) right) =>
+        Math.Abs(left.Duty + (right.Duty - left.Duty) * (point.Temp - left.Temp) / (double)(right.Temp - left.Temp) - point.Duty);
 
     public static List<(int Temp, int Duty)> PrepareProfile(IReadOnlyList<(int Temp, int Duty)> points)
     {

@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using DeviceHub.ModuleSdk;
 
-namespace DeviceHub.Core;
+namespace DeviceHub.Modules.EvgaClc;
 
 public sealed class UsbXpressSession : IProtocolSession
 {
@@ -20,8 +20,12 @@ public sealed class UsbXpressSession : IProtocolSession
     private readonly object _gate = new();
     private IntPtr _siHandle = IntPtr.Zero;
     private IntPtr _winUsb = IntPtr.Zero;
-    private IntPtr _file = HidNative.InvalidHandle;
+    private IntPtr _file = FileNative.InvalidHandle;
     private Process? _host;
+    private const int MissLimit = 3;
+    private int _misses;
+
+    public string HostPath { get; init; } = Path.Combine(AppContext.BaseDirectory, "DeviceHub.UsbXpressHost.exe");
 
     public UsbXpressSession(int vendorId, int productId, string? devicePath = null)
     {
@@ -29,6 +33,10 @@ public sealed class UsbXpressSession : IProtocolSession
         _productId = productId;
         _devicePath = devicePath ?? "";
     }
+
+    private string? UsbPath() =>
+        Hub.Services.UsbDevices().FirstOrDefault(item => item.VendorId == _vendorId && item.ProductId == _productId)
+            ?.Collections.FirstOrDefault()?.DevicePath;
 
     public bool IsOpen => _siHandle != IntPtr.Zero || _winUsb != IntPtr.Zero || _host is { HasExited: false };
     public bool Busy { get; private set; }
@@ -47,7 +55,7 @@ public sealed class UsbXpressSession : IProtocolSession
         if (TryOpenWinUsb())
             return true;
         OpenError ??= "No USBXpress or WinUSB path is available for this cooler.";
-        Serilog.Log.Warning("CLC USB session did not open: {Error}", OpenError);
+        Hub.Warning("CLC USB session did not open: {Error}", OpenError);
         return false;
     }
 
@@ -55,44 +63,67 @@ public sealed class UsbXpressSession : IProtocolSession
 
     public (bool Ok, byte[] Response, int Error, string? Message) Transact(ProtocolRequest request)
     {
-        if (!IsOpen && !TryOpen())
-            return (false, [], 0, OpenError ?? "USB session is closed.");
         lock (_gate)
         {
-            try
+            if (!IsOpen && !TryOpen())
+                return (false, [], 0, OpenError ?? "USB session is closed.");
+            var result = Send(request);
+            _misses = result.Ok ? 0 : _misses + 1;
+            // A cooler that was unplugged or asleep needs a new handle.
+            if (_misses >= MissLimit)
             {
-                if (request.Kind == ReportKind.UsbControl)
-                {
-                    var value = request.ControlValue == 0 ? FlushBuffers : (ushort)request.ControlValue;
-                    return Control(value);
-                }
+                _misses = 0;
+                Hub.Trial("Cooler USB session closed after {Count} failed requests: {Error}", MissLimit, result.Message);
+                Dispose();
+            }
 
-                if (_host is { HasExited: false })
-                    return HostTransact(request);
-                Begin();
-                if (request.Buffer.Length > 0 && !Write(request.Buffer))
-                    return (false, [], Marshal.GetLastWin32Error(), "USB bulk write failed.");
-                var length = request.ResponseLength > 0 ? request.ResponseLength : ReadLength;
-                var read = Read(length);
-                return read.Length == 0
-                    ? (false, [], Marshal.GetLastWin32Error(), "USB bulk read failed.")
-                    : (true, read, 0, null);
-            }
-            catch (Exception ex)
-            {
-                Serilog.Log.Warning(ex, "USBXpress {Purpose} failed", request.Purpose);
-                return (false, [], 0, ex.Message);
-            }
+            return result;
         }
     }
 
-    public void Dispose()
+    private (bool Ok, byte[] Response, int Error, string? Message) Send(ProtocolRequest request)
+    {
+        try
+        {
+            if (request.Kind == ReportKind.UsbControl)
+            {
+                var value = request.ControlValue == 0 ? FlushBuffers : (ushort)request.ControlValue;
+                return Control(value);
+            }
+
+            if (_host is { HasExited: false })
+                return HostTransact(request);
+            Begin();
+            if (request.Buffer.Length > 0 && !Write(request.Buffer))
+                return (false, [], Marshal.GetLastWin32Error(), "USB bulk write failed.");
+            var length = request.ResponseLength > 0 ? request.ResponseLength : ReadLength;
+            var read = Read(length);
+            return read.Length == 0
+                ? (false, [], Marshal.GetLastWin32Error(), "USB bulk read failed.")
+                : (true, read, 0, null);
+        }
+        catch (Exception ex)
+        {
+            Hub.Warning(ex, "USBXpress {Purpose} failed", request.Purpose);
+            return (false, [], 0, ex.Message);
+        }
+    }
+
+    private static string? ReadHostLine(Process host, int milliseconds)
+    {
+        var line = host.StandardOutput.ReadLineAsync();
+        return line.Wait(milliseconds) ? line.Result : null;
+    }
+
+    private void CloseHost(bool kill)
     {
         if (_host is not null)
         {
             try
             {
-                if (!_host.HasExited)
+                if (kill)
+                    _host.Kill(true);
+                else if (!_host.HasExited)
                 {
                     _host.StandardInput.WriteLine("QUIT");
                     _host.StandardInput.Flush();
@@ -107,7 +138,11 @@ public sealed class UsbXpressSession : IProtocolSession
             _host.Dispose();
             _host = null;
         }
+    }
 
+    public void Dispose()
+    {
+        CloseHost(kill: false);
         if (_siHandle != IntPtr.Zero)
         {
             SiClose(_siHandle);
@@ -120,10 +155,10 @@ public sealed class UsbXpressSession : IProtocolSession
             _winUsb = IntPtr.Zero;
         }
 
-        if (_file != IntPtr.Zero && _file != HidNative.InvalidHandle)
+        if (_file != IntPtr.Zero && _file != FileNative.InvalidHandle)
         {
-            HidNative.CloseHandle(_file);
-            _file = HidNative.InvalidHandle;
+            FileNative.CloseHandle(_file);
+            _file = FileNative.InvalidHandle;
         }
     }
 
@@ -144,7 +179,7 @@ public sealed class UsbXpressSession : IProtocolSession
             SiFlushBuffers(handle, 1, 1);
             OpenError = null;
             Busy = false;
-            Serilog.Log.Information("Opened USBXpress {Vendor:X4}:{Product:X4} index {Index}", _vendorId, _productId, i);
+            Hub.Trial("Opened USBXpress {Vendor:X4}:{Product:X4} index {Index}", _vendorId, _productId, i);
             return true;
         }
 
@@ -153,7 +188,7 @@ public sealed class UsbXpressSession : IProtocolSession
 
     private bool TryOpenHost()
     {
-        var exe = Path.Combine(AppContext.BaseDirectory, "DeviceHub.UsbXpressHost.exe");
+        var exe = HostPath;
         if (!File.Exists(exe))
         {
             OpenError = "The 32-bit USBXpress host is missing.";
@@ -182,7 +217,7 @@ public sealed class UsbXpressSession : IProtocolSession
 
             process.StandardInput.WriteLine("OPEN " + _vendorId.ToString("X4") + " " + _productId.ToString("X4"));
             process.StandardInput.Flush();
-            var reply = process.StandardOutput.ReadLine();
+            var reply = ReadHostLine(process, 6000);
             if (reply is null || !reply.StartsWith("OK", StringComparison.OrdinalIgnoreCase))
             {
                 OpenError = string.IsNullOrWhiteSpace(reply) ? "The 32-bit USBXpress host did not open the cooler." : reply;
@@ -194,13 +229,13 @@ public sealed class UsbXpressSession : IProtocolSession
             _host = process;
             OpenError = null;
             Busy = false;
-            Serilog.Log.Information("Opened USBXpress host {Vendor:X4}:{Product:X4}", _vendorId, _productId);
+            Hub.Trial("Opened USBXpress host {Vendor:X4}:{Product:X4}", _vendorId, _productId);
             return true;
         }
         catch (Exception ex)
         {
             OpenError = ex.Message;
-            Serilog.Log.Warning(ex, "USBXpress host did not start");
+            Hub.Warning(ex, "USBXpress host did not start");
             return false;
         }
     }
@@ -219,9 +254,14 @@ public sealed class UsbXpressSession : IProtocolSession
                 hex = request.HostCall;
             _host.StandardInput.WriteLine("TX " + hex + " " + length);
             _host.StandardInput.Flush();
-            var reply = _host.StandardOutput.ReadLine();
+            // The host itself waits up to 2 s for the write and twice 2 s for the read.
+            var reply = ReadHostLine(_host, Math.Max(request.TimeoutMs, 500) + 4500);
             if (reply is null)
-                return (false, [], 0, "USBXpress host ended.");
+            {
+                // A late answer would be taken for the next one, so start over.
+                CloseHost(kill: true);
+                return (false, [], 0, "USBXpress host did not answer.");
+            }
             if (reply.StartsWith("DATA ", StringComparison.OrdinalIgnoreCase))
                 return (true, Convert.FromHexString(reply[5..].Trim()), 0, null);
             if (reply.Equals("OK", StringComparison.OrdinalIgnoreCase))
@@ -248,19 +288,19 @@ public sealed class UsbXpressSession : IProtocolSession
     private bool TryOpenWinUsb()
     {
         var path = string.IsNullOrWhiteSpace(_devicePath)
-            ? TransportEnumerator.UsbPath(_vendorId, _productId)
+            ? UsbPath()
             : _devicePath;
         if (string.IsNullOrWhiteSpace(path))
             return false;
-        var handle = HidNative.CreateFile(
+        var handle = FileNative.CreateFile(
             path,
-            HidNative.GenericRead | HidNative.GenericWrite,
-            HidNative.FileShareRead | HidNative.FileShareWrite,
+            FileNative.GenericRead | FileNative.GenericWrite,
+            FileNative.FileShareRead | FileNative.FileShareWrite,
             IntPtr.Zero,
-            HidNative.OpenExisting,
+            FileNative.OpenExisting,
             0,
             IntPtr.Zero);
-        if (handle == HidNative.InvalidHandle)
+        if (handle == FileNative.InvalidHandle)
         {
             var error = Marshal.GetLastWin32Error();
             Busy = error is 5 or 32;
@@ -272,7 +312,7 @@ public sealed class UsbXpressSession : IProtocolSession
 
         if (!WinUsbInitialize(handle, out var winusb) || winusb == IntPtr.Zero)
         {
-            HidNative.CloseHandle(handle);
+            FileNative.CloseHandle(handle);
             OpenError = "WinUSB is not bound to this cooler.";
             return false;
         }
@@ -281,7 +321,7 @@ public sealed class UsbXpressSession : IProtocolSession
         _winUsb = winusb;
         OpenError = null;
         Busy = false;
-        Serilog.Log.Information("Opened WinUSB {Vendor:X4}:{Product:X4}", _vendorId, _productId);
+        Hub.Trial("Opened WinUSB {Vendor:X4}:{Product:X4}", _vendorId, _productId);
         return true;
     }
 

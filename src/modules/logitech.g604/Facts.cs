@@ -7,10 +7,10 @@ public static class G604Facts
     public static ModuleCapabilities Capabilities() => new()
     {
         Role = "mouse",
+        Helper = HelperUse.Always, // turns the wheel in windows of elevated programs
         NeedsVendorSession = true,
         InterpretsReports = true,
         HostEnergy = true,
-        ImportKind = "lghub-mouse",
         ImportLabel = "Import from Logitech G HUB",
         PreferredOutputLength = 20,
         ReceiverProductIds = [0xC539],
@@ -29,6 +29,11 @@ public static class G604Facts
             ["g13"] = "mouse-forward",
             ["scroll-right"] = "mouse-forward",
             ["middle"] = "middle-click",
+        },
+        VirtualDevices = new()
+        {
+            ProductIds = [0xC231, 0xC232],
+            NameContains = ["LGVirHid", "LGHUBDEVICE", "LGHUBVirtual", "logi_joy"],
         },
         KnownProducts =
         [

@@ -8,8 +8,10 @@ namespace DeviceHub.Core;
 
 public sealed record ApplyResult(bool WrittenToDevice, bool Failed, string Text)
 {
+    public IReadOnlyList<string> Parts { get; init; } = [];
+
     public static ApplyResult Applied(string name, IReadOnlyList<string> actions) =>
-        new(true, false, "Applied to " + name + ".");
+        new(true, false, "Applied to " + name + ".") { Parts = actions };
 
     public static ApplyResult Playing(string name, string profile) =>
         new(true, false, profile + " is on " + name + ".");
@@ -64,7 +66,6 @@ public sealed class LiveDevice
     public int MouseSpyMask { get; set; }
     public DateTime LastButtonUtc { get; set; }
     public string LastButton { get; set; } = "";
-    public bool SpyHeard { get; set; }
     // Reports read from the mouse since the last macro watch line: button spy,
     // wheel, and everything else keyed by feature index.
     public int SpyReports;
@@ -73,6 +74,9 @@ public sealed class LiveDevice
     public DateTime LastMacroUtc { get; set; }
     public string LastMacroNote { get; set; } = "";
     public int HidTimeouts { get; set; }
+    public bool CoolingHeld { get; set; }
+    public DateTime NextHoldUtc { get; set; }
+    public string CoolingNote { get; set; } = "";
 }
 
 public sealed class BatterySample
@@ -84,16 +88,15 @@ public sealed class BatterySample
 public sealed partial class HubRuntime : IAsyncDisposable
 {
     private readonly CancellationTokenSource _stop = new();
-    private readonly List<LiveDevice> _live = [];
+    private readonly SnapshotList<LiveDevice> _live = new();
     private ModuleSupervisor? _modules;
     private Task? _loop;
     private Task? _vendorWatch;
-    private readonly object _buttonGate = new();
-    private byte _headsetButtons;
-    private DateTime _wheelDownUtc;
-    private bool _wheelLongSent;
-    private DateTime _lastMicUtc;
-    private DateTime _lastWheelUtc;
+    private Task? _helperWatch;
+    private readonly HelperNeed _helperNeed = new();
+    private long _shellNeeded;
+    private readonly HashSet<string> _shellLoaded = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HeadsetButtons _headsetButtons = new();
     private LiveDevice? _scrollHoldDevice;
     private string _scrollHoldControl = "";
     private long _scrollHoldUntil;
@@ -106,7 +109,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
     private DateTime _energyUtc;
     private string? _viewInstance;
     private string? _viewTab;
-    private readonly Dictionary<string, string> _gpuFollowTemp = new(StringComparer.OrdinalIgnoreCase);
     public AppSettings Settings { get; private set; } = new();
     public IReadOnlyList<LiveDevice> Devices => _live;
     public IReadOnlyList<LoadedModule> Modules => _modules?.Modules ?? [];
@@ -128,29 +130,69 @@ public sealed partial class HubRuntime : IAsyncDisposable
     {
         Settings = SettingsStore.Load();
         HubLog.Start(Settings.Logging);
-        HostService.EnsureRunning();
         ForgetIgnoredDevices();
         StartupRegistration.Apply(Settings.General.StartWithWindows, Settings.General.StartMinimized);
         _modules = new ModuleSupervisor();
-        await _modules.StartAsync(_stop.Token).ConfigureAwait(false);
-        LoadShellWorkers();
+        await _modules.StartAsync(Settings.Security, _stop.Token).ConfigureAwait(false);
+        // Before the first poll, so the devices do not wait for their helpers one by one.
+        var enabled = Settings.Devices.Where(item => item.Enabled && !IsUserIgnored(item.InstanceId)).Select(item => item.ModuleId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        ManageHelpers(_modules.Modules.Where(item => enabled.Contains(item.ModuleId)).ToList());
+        _helperWatch = Task.Run(() => WatchHelpers(_stop.Token));
         _loop = Task.Run(() => Loop(_stop.Token));
         _vendorWatch = Task.Run(() => WatchVendorSoftware(_stop.Token));
         Serilog.Log.Information("DeviceHub runtime started.");
     }
 
-    // The code shell starts empty. A module's background code is loaded only
-    // when that module is installed.
-    private void LoadShellWorkers()
+    // The elevated helpers run for the modules that are on, and only as long.
+    private async Task WatchHelpers(CancellationToken cancellationToken)
     {
-        if (_modules is null)
-            return;
-        var workers = _modules.Modules.Where(module => !string.IsNullOrWhiteSpace(module.Capabilities.ShellWorker)).ToList();
-        if (workers.Count == 0)
-            return;
-        CodeShellClient.Ensure();
-        foreach (var module in workers)
-            CodeShellClient.Load(module.ModuleId, module.AssemblyPath, module.Capabilities.ShellWorker);
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(5000, cancellationToken).ConfigureAwait(false);
+                ManageHelpers(_live.ToArray().Where(item => item.ModuleActive && !item.Hidden).Select(item => item.Module).Distinct().ToList());
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                Serilog.Log.Warning(ex, "The elevated helpers were not checked.");
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    private void ManageHelpers(IReadOnlyCollection<LoadedModule> active)
+    {
+        var now = Environment.TickCount64;
+        switch (_helperNeed.Next(active, HostService.IsAlive(), HostService.LastUse, now))
+        {
+            case HelperStep.Start:
+                HostService.EnsureRunning();
+                break;
+            case HelperStep.Stop:
+                HostService.Stop();
+                break;
+        }
+
+        // The code shell starts empty and gets the background code of active modules only.
+        var workers = active.Where(module => !string.IsNullOrWhiteSpace(module.Caps().ShellWorker)).ToList();
+        if (workers.Count > 0)
+        {
+            _shellNeeded = now;
+            // Tried again only while the helper runs. Without it, every try would ask the
+            // user for permission.
+            foreach (var module in workers.Where(module => _shellLoaded.Add(module.ModuleId) || (!CodeShellClient.Has(module.ModuleId) && HostService.IsAlive())))
+                CodeShellClient.Load(module.ModuleId, module.AssemblyPath, module.Caps().ShellWorker);
+        }
+        else if (_shellNeeded != 0 && now - _shellNeeded > 60_000)
+        {
+            _shellNeeded = 0;
+            _shellLoaded.Clear();
+            CodeShellClient.Stop();
+        }
     }
 
     public void NoteView(string? instanceId, string? tab)
@@ -373,8 +415,23 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var device = Find(instanceId);
         if (device is null)
             return;
-        if (!enabled && device.Module.IsMouse())
-            await StopMouseListenerAsync(device).ConfigureAwait(true);
+        if (!enabled && NeedsHandBack(device))
+        {
+            // Hold the device until it is released, or a poll takes it over again.
+            var io = DeviceIo(device);
+            await io.WaitAsync().ConfigureAwait(true);
+            try
+            {
+                await HandBackAsync(device).ConfigureAwait(true);
+                device.Record.Enabled = false;
+                ReleaseDevice(device, "Module off. Device released.");
+            }
+            finally
+            {
+                io.Release();
+            }
+        }
+
         device.Record.Enabled = enabled;
         if (!enabled)
         {
@@ -397,28 +454,59 @@ public sealed partial class HubRuntime : IAsyncDisposable
         Touch();
     }
 
-    private async Task StopMouseListenerAsync(LiveDevice device)
+    // These devices keep doing what DeviceHub told them last: a mouse stays silent, a
+    // fanless graphics card stays fanless.
+    private static bool NeedsHandBack(LiveDevice device) =>
+        device.Module.IsMouse() || device.Module.IsGpu() || device.Module.IsCooler();
+
+    private async Task HandBackOnExitAsync(LiveDevice device)
+    {
+        var io = DeviceIo(device);
+        var held = await io.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        try
+        {
+            await HandBackAsync(device).WaitAsync(TimeSpan.FromSeconds(2.5)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "{Name} did not confirm that it works on its own again before exit", device.Record.Nickname);
+        }
+        finally
+        {
+            if (held)
+                io.Release();
+        }
+    }
+
+    private async Task HandBackAsync(LiveDevice device)
     {
         if (_modules is null || device.Session is not { IsOpen: true })
             return;
-        var turn = await _modules.ApplyAsync(device.Module.ModuleId, new ModuleContext
-        {
-            Identity = ToIdentity(device),
-            OpaqueState = device.OpaqueState,
-            Action = "listener-stop",
-        }, CancellationToken.None).ConfigureAwait(true);
-        if (turn is null)
-            return;
-        if (device.Session is { IsOpen: true })
-        {
-            foreach (var request in turn.Requests)
-                device.Session.Transact(request);
-        }
-
-        device.SpyHeard = false;
-
-        if (!string.IsNullOrWhiteSpace(turn.OpaqueState))
-            device.OpaqueState = turn.OpaqueState;
+        var mouse = device.Module.IsMouse();
+        var confirmed = await HandBack.RunAsync(
+            async exchanges =>
+            {
+                var turn = await _modules.ApplyAsync(device.Module.ModuleId, new ModuleContext
+                {
+                    Identity = ToIdentity(device),
+                    OpaqueState = device.OpaqueState,
+                    ProfileJson = mouse ? null : ProfileJsonForApply(device, ActiveProfile(device)),
+                    Action = mouse ? "listener-stop" : "release",
+                    Exchanges = exchanges,
+                }, CancellationToken.None).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(turn?.OpaqueState))
+                    device.OpaqueState = turn.OpaqueState;
+                return turn;
+            },
+            requests => ExecuteAsync(device, requests)).ConfigureAwait(false);
+        var state = mouse ? "onboard mode with its own buttons and wheel"
+            : device.Module.IsGpu() ? "automatic fan control"
+            : "its standard fan curve";
+        if (confirmed)
+            LogFor(device).Information("{Name} is back in {State}", device.Record.Nickname, state);
+        else
+            Serilog.Log.Warning("{Name} did not confirm {State}", device.Record.Nickname, state);
+        device.CoolingNote = "";
     }
 
     public void SetShowHiddenDevices(bool show)
@@ -507,7 +595,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
     public bool IsHidden(LiveDevice device) =>
         device.Hidden
         || IsUserIgnored(device.Record.InstanceId)
-        || DeviceNaming.IsVendorVirtualHid(device.Record.VendorId, device.Record.ProductId, device.Record.Product, device.Record.Nickname, device.Record.InstanceId)
+        || device.Module.IsVirtual(device.Record)
         || (device.Module.IsHiddenCableRecord(device.Record, Settings.Devices));
 
     public void SetNickname(string instanceId, string nickname)
@@ -666,7 +754,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var name = device.Record.Nickname;
         if (_modules is null)
             return ApplyResult.NotApplied(name, HostError ?? "The module host is not running.");
-        Serilog.Log.Information("Apply {Action} to {Instance} {Name}", action, device.Record.InstanceId, name);
+        if (action != "hold")
+            LogFor(device).Information("Apply {Action} to {Instance} {Name}", action, device.Record.InstanceId, name);
         if (device.Module.IsHeadset() && device.HidRetryUtc > DateTime.UtcNow)
         {
             if (device.Session is { IsOpen: true })
@@ -716,8 +805,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
             device.OpaqueState = turn.OpaqueState ?? device.OpaqueState;
             if (turn.Snapshot is not null)
                 AbsorbTelemetry(device.Snapshot, turn.Snapshot);
-                if (device.Module.IsMonitor())
-                    StampMonitorPaths(device);
+            if (device.Module.IsMonitor())
+                StampMonitorPaths(device);
             if (turn.Failed)
             {
                 if (turn.RestoreBackup)
@@ -738,8 +827,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
                 context.OpaqueState = device.OpaqueState;
                 for (var i = 0; i < turn.Requests.Count; i++)
                 {
-                    var exchange = context.Exchanges.ElementAtOrDefault(i);
-                    if (exchange is null || !exchange.Success || HidppRejected(device, exchange.Response))
+                    var exchange = next.ElementAtOrDefault(i);
+                    if (exchange is null || !exchange.Success || Refused(device, exchange.Response))
                     {
                         if (turn.Requests[i].Id.StartsWith("sector", StringComparison.Ordinal))
                         {
@@ -795,11 +884,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
         }
     }
 
-    private static bool HidppRejected(LiveDevice device, byte[] response) =>
-        device.Module.UsesHid()
-        && response.Length > 2
-        && response[0] is 0x10 or 0x11 or 0x12
-        && response[2] is 0x8F or 0xFF;
+    private static bool Refused(LiveDevice device, byte[] response) =>
+        ModuleParts.Surface(device.Module)?.Refused(response) == true;
 
     private static void AbsorbTelemetry(DeviceSnapshot live, DeviceSnapshot incoming)
     {
@@ -882,6 +968,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var live = Find(instanceId);
         if (live is not null)
         {
+            if (NeedsHandBack(live) && live.ModuleActive)
+                Task.Run(() => HandBackOnExitAsync(live)).Wait(TimeSpan.FromSeconds(4));
             live.Session?.Dispose();
             _live.Remove(live);
         }
@@ -922,6 +1010,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
     public string CloseVendorSoftware(string manufacturer)
     {
         var closed = 0;
+        var refused = "";
         foreach (var group in Conflicts.Where(item => item.Manufacturer.Equals(manufacturer, StringComparison.OrdinalIgnoreCase)).GroupBy(item => item.Pid))
         {
             try
@@ -934,10 +1023,13 @@ public sealed partial class HubRuntime : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Serilog.Log.Warning(ex, "Could not close {Product}", group.First().Product);
+                refused = group.First().Product;
+                Serilog.Log.Warning(ex, "Could not close {Product}", refused);
             }
         }
 
+        if (refused.Length > 0)
+            return refused + " could not be closed, probably because it runs as administrator. Quit it yourself, for example from its tray icon.";
         return closed == 0 ? "Nothing was closed." : "Asked " + manufacturer + " to close.";
     }
 
@@ -978,7 +1070,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
     public IReadOnlyList<ManufacturerImportItem> ScanManufacturerSettings(string instanceId)
     {
         var device = Find(instanceId);
-        return device is null ? [] : ManufacturerImport.Scan(device.Module.ModuleId, device.Module.Caps().ImportKind);
+        return device is null ? [] : ManufacturerImport.Scan(device.Module);
     }
 
     public string ImportManufacturerItems(string instanceId, IEnumerable<string> ids)
@@ -987,7 +1079,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var wanted = ids.ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (wanted.Count == 0)
             return "Nothing was selected.";
-        var planned = ManufacturerImport.Plan(ManufacturerImport.Scan(device.Module.ModuleId, device.Module.Caps().ImportKind).ToList(), wanted);
+        var planned = ManufacturerImport.Plan(ManufacturerImport.Scan(device.Module), wanted);
         if (planned.Count == 0)
             return "None of the selected items could be imported.";
         foreach (var item in planned)
@@ -1111,9 +1203,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
                 {
                     if (!device.ModuleActive || device.Hidden || IsHidden(device) || !device.Present || _modules is null)
                         continue;
-                    if (device.Module.IsMonitor() && MonitorInventory.WidgetCenterOwnsBus())
+                    if (ModuleParts.Driver(device.Module)?.LineTaken() == true)
                     {
-                        MonitorDdc.Release();
                         device.NextPollUtc = DateTime.UtcNow.AddSeconds(2);
                         continue;
                     }
@@ -1131,7 +1222,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
                     if (device.Module.IsMonitor())
                         interval = Math.Max(interval, device.MonitorReadOnce ? 300000 : 15000);
                     if (device.Module.IsMouse())
-                        interval = Math.Max(interval, 4000);
+                        interval = MousePace.IntervalMs(device.Snapshot, interval);
                     if (device.Module.IsSystem())
                         interval = Math.Max(interval, 2000);
                     if (!device.Module.UsesHid() && !device.Module.IsCooler())
@@ -1181,8 +1272,12 @@ public sealed partial class HubRuntime : IAsyncDisposable
                     try
                     {
                         await PollAsync(device, cancellationToken).ConfigureAwait(false);
+                        if (device.Module.IsMouse())
+                            device.NextPollUtc = DateTime.UtcNow.AddMilliseconds(MousePace.IntervalMs(device.Snapshot, interval));
+                        if (device.Module.IsMonitor() && !device.Snapshot.Values.ContainsKey("brightness"))
+                            device.NextPollUtc = DateTime.UtcNow.AddSeconds(60);
                         if (device.CableAttached)
-                            ApplyCorsairCableLink(device);
+                            device.Present = true;
                     }
                     finally
                     {
@@ -1190,8 +1285,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
                         ReleaseTransientSession(device);
                     }
                     NoteBattery(device);
-                    NoteGpuZeroDb(device);
-                    NoteGpuFollow(device);
+                    HoldCooling(device);
                     await WatchShutdownAsync(device).ConfigureAwait(false);
                     Touch();
                 }
@@ -1222,6 +1316,34 @@ public sealed partial class HubRuntime : IAsyncDisposable
         }
     }
 
+    // HID devices are shared: the rules decide which module gets one. Everything else is
+    // found by the module itself.
+    private IEnumerable<(LoadedModule Module, PhysicalHidDevice Hardware)> FindHardware(bool showHidden)
+    {
+        var modules = _modules!.Modules.ToArray();
+        foreach (var hardware in HidEnumerator.Enumerate())
+        {
+            if (ModuleDiscovery.Match(modules, hardware, showHidden) is { } module && module.UsesHid())
+                yield return (module, hardware);
+        }
+
+        foreach (var module in modules.Where(item => !item.UsesHid()))
+        {
+            IReadOnlyList<PhysicalHidDevice> found = [];
+            try
+            {
+                found = ModuleParts.Driver(module)?.Find() ?? [];
+            }
+            catch (Exception ex)
+            {
+                Serilog.Log.Warning(ex, "{Module} could not list its devices.", module.ModuleId);
+            }
+
+            foreach (var hardware in found.Where(item => ModuleDiscovery.Match([module], item, showHidden) is not null))
+                yield return (module, hardware);
+        }
+    }
+
     private void RefreshDevices()
     {
         if (_modules is null)
@@ -1238,18 +1360,11 @@ public sealed partial class HubRuntime : IAsyncDisposable
 
         var showHidden = Settings.General.ShowHiddenDevices;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var hardware in HidEnumerator.Enumerate(showHidden).Concat(TransportEnumerator.Enumerate()))
+        foreach (var (module, hardware) in FindHardware(showHidden))
         {
-            if (!showHidden && DeviceNaming.IsVendorVirtualHid(hardware.VendorId, hardware.ProductId, hardware.Product, hardware.BusReportedName))
-                continue;
             if (!showHidden && IsUserIgnored(hardware.GroupId))
                 continue;
-            var module = ModuleDiscovery.Match(_modules.Modules, hardware, showHidden);
-            if (module is null)
-                continue;
-            if (!TransportFits(module, hardware))
-                continue;
-            if (TryAttachCorsairCable(module, hardware, seen) && !showHidden)
+            if (TryAttachCable(module, hardware, seen) && !showHidden)
                 continue;
             var id = hardware.GroupId;
             seen.Add(id);
@@ -1266,7 +1381,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
                     && existing.Hardware.ProductId == 0
                     && hardware.ProductId != 0)
                 {
-                    if (AbsorbGpuIdentity(existing.Record, hardware) | NormalizeCoolerPoll(existing.Record))
+                    if (AbsorbGpuIdentity(existing.Record, hardware) | Repair(module, existing.Record))
                         Save();
                     continue;
                 }
@@ -1279,7 +1394,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
 
                 existing.Hardware = hardware;
                 existing.Present = true;
-                existing.Hidden = IsHiddenHardware(hardware, existing.Record.InstanceId);
+                existing.Hidden = IsHiddenHardware(module, hardware, existing.Record.InstanceId);
                 if (!existing.Module.IsHeadset() && !existing.Snapshot.Connected)
                 {
                     existing.Snapshot.Connected = true;
@@ -1287,16 +1402,16 @@ public sealed partial class HubRuntime : IAsyncDisposable
                         existing.Snapshot.Link = "connected";
                 }
 
-                var renamed = DeviceNaming.Official(module.DisplayName, existing.Record.Manufacturer, hardware.Product, NamingHint(hardware), hardware.VendorId, hardware.ProductId);
+                var renamed = DeviceNaming.Official(module, existing.Record.Manufacturer, hardware.Product, NamingHint(hardware), hardware.VendorId, hardware.ProductId);
                 var changed = false;
-                if (existing.Record.Nickname is "Corsair Void Pro" or "Corsair VOID" or "Corsair headset" && !renamed.Equals(existing.Record.Nickname, StringComparison.Ordinal))
+                if (!module.IsMonitor() && module.Caps().OldNames.Contains(existing.Record.Nickname) && !renamed.Equals(existing.Record.Nickname, StringComparison.Ordinal))
                 {
                     existing.Record.Nickname = renamed;
                     existing.Record.Product = renamed;
                     changed = true;
                 }
 
-                if (module.IsMonitor() && (DeviceNaming.IsGeneric(existing.Record.Nickname) || existing.Record.Nickname.Equals("ASUS display", StringComparison.OrdinalIgnoreCase)))
+                if (module.IsMonitor() && module.IsStandIn(existing.Record.Nickname))
                 {
                     existing.Record.Nickname = module.NamedModel(hardware.Product) ?? hardware.Product;
                     existing.Record.Product = existing.Record.Nickname;
@@ -1304,7 +1419,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
                 }
 
                 changed |= AbsorbGpuIdentity(existing.Record, hardware);
-                changed |= NormalizeCoolerPoll(existing.Record);
+                changed |= Repair(module, existing.Record);
                 if (changed)
                     Save();
 
@@ -1318,7 +1433,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
             var official = module.IsMonitor()
                 ? module.NamedModel(hardware.Product) ?? hardware.Product
                 : module.OfficialName(hardware.VendorId, hardware.ProductId)
-                    ?? DeviceNaming.Official(module.DisplayName, maker, hardware.Product, NamingHint(hardware), hardware.VendorId, hardware.ProductId);
+                    ?? DeviceNaming.Official(module, maker, hardware.Product, NamingHint(hardware), hardware.VendorId, hardware.ProductId);
             if (record is null)
             {
                 record = new DeviceRecord
@@ -1350,7 +1465,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
                 if (!module.IsGpu() && !module.IsMonitor())
                     NotePossibleAdopt(record, previous);
             }
-            else if (ApplyOfficialName(record, maker, official, hardware) | AbsorbGpuIdentity(record, hardware) | NormalizeCoolerPoll(record))
+            else if (ApplyOfficialName(module, record, maker, official, hardware) | AbsorbGpuIdentity(record, hardware) | Repair(module, record))
             {
                 Save();
             }
@@ -1362,12 +1477,12 @@ public sealed partial class HubRuntime : IAsyncDisposable
                 Module = module,
                 Record = record,
                 Snapshot = new DeviceSnapshot { Summary = record.Nickname, Connected = true, Link = "connected" },
-                Hidden = IsHiddenHardware(hardware, record.InstanceId),
+                Hidden = IsHiddenHardware(module, hardware, record.InstanceId),
             });
         }
 
         foreach (var live in _live.Where(item => item.CableAttached))
-            ApplyCorsairCableLink(live);
+            live.Present = true;
 
         foreach (var gone in _live.Where(item => !seen.Contains(item.Record.InstanceId) && !item.CableAttached))
         {
@@ -1394,12 +1509,12 @@ public sealed partial class HubRuntime : IAsyncDisposable
         if (_modules is null)
             return;
         var stale = Settings.Devices
-            .Where(item => item.InstanceId.StartsWith("monitor-DISPLAY", StringComparison.OrdinalIgnoreCase))
+            .Where(item => ModuleOf(item.ModuleId) is { } owner && ModuleParts.Driver(owner)?.Keeps(Stored(item)) == false)
             .ToList();
         if (stale.Count > 0)
         {
             foreach (var record in stale)
-                Settings.Devices.Remove(record);
+                RemoveStoredDevice(record);
             Save();
         }
 
@@ -1492,8 +1607,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var module = ModuleOf(left.ModuleId);
         if (module is not null && module.IsGpu() && module.SameFamily(left, right))
             return true;
-        return GpuIdentity.SameAdapter(left.Product, left.ProductId, right.Product, right.ProductId)
-            || GpuIdentity.SameAdapter(left.Nickname, left.ProductId, right.Nickname, right.ProductId);
+        return module is not null && SameByDriver(module, left, right.ProductId, right.Product, right.Nickname);
     }
 
     private static bool SameGpuCard(DeviceRecord record, LoadedModule module, PhysicalHidDevice hardware)
@@ -1502,9 +1616,13 @@ public sealed partial class HubRuntime : IAsyncDisposable
             return false;
         if (module.SameFamily(record, hardware))
             return true;
-        return GpuIdentity.SameAdapter(record.Product, record.ProductId, hardware.Product, hardware.ProductId)
-            || GpuIdentity.SameAdapter(record.Nickname, record.ProductId, hardware.Product, hardware.ProductId);
+        return SameByDriver(module, record, hardware.ProductId, hardware.Product, hardware.Product);
     }
+
+    private static bool SameByDriver(LoadedModule module, DeviceRecord record, int productId, string product, string nickname) =>
+        ModuleParts.Driver(module) is { } driver
+        && (driver.SameDevice(record.Product, record.ProductId, product, productId)
+            || driver.SameDevice(record.Nickname, record.ProductId, nickname, productId));
 
     private static bool AbsorbGpuIdentity(DeviceRecord record, PhysicalHidDevice hardware)
     {
@@ -1577,24 +1695,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
         ProfileLibrary.DeleteDevice(record.InstanceId);
     }
 
-    private static bool TransportFits(LoadedModule module, PhysicalHidDevice hardware)
-    {
-        var transport = module.Caps().Transport;
-        if (hardware.GroupId.StartsWith("usb-", StringComparison.OrdinalIgnoreCase))
-            return transport.Equals("usbxpress", StringComparison.OrdinalIgnoreCase);
-        if (hardware.GroupId.StartsWith("nvapi-", StringComparison.OrdinalIgnoreCase)
-            || hardware.GroupId.StartsWith("pci-", StringComparison.OrdinalIgnoreCase))
-            return transport.Equals("nvapi", StringComparison.OrdinalIgnoreCase);
-        if (hardware.GroupId.StartsWith("system-", StringComparison.OrdinalIgnoreCase))
-            return transport.Equals("system", StringComparison.OrdinalIgnoreCase);
-        if (hardware.GroupId.StartsWith("monitor-", StringComparison.OrdinalIgnoreCase))
-            return transport.Equals("monitor", StringComparison.OrdinalIgnoreCase);
-        return module.UsesHid();
-    }
-
-    private bool IsHiddenHardware(PhysicalHidDevice hardware, string instanceId) =>
-        IsUserIgnored(instanceId)
-        || DeviceNaming.IsVendorVirtualHid(hardware.VendorId, hardware.ProductId, hardware.Product, hardware.BusReportedName);
+    private bool IsHiddenHardware(LoadedModule module, PhysicalHidDevice hardware, string instanceId) =>
+        IsUserIgnored(instanceId) || module.IsVirtual(hardware);
 
     private void ForgetIgnoredDevices()
     {
@@ -1622,8 +1724,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
     }
 
     private bool IsIgnoredRecord(DeviceRecord record) =>
-        DeviceNaming.IsVendorVirtualHid(record.VendorId, record.ProductId, record.Product, record.Nickname, record.InstanceId)
-        || (ModuleOf(record.ModuleId)?.IsHiddenCableRecord(record, Settings.Devices) ?? false);
+        ModuleOf(record.ModuleId) is { } module
+        && (module.IsVirtual(record) || module.IsHiddenCableRecord(record, Settings.Devices));
 
     private bool IsUserIgnored(string instanceId) =>
         Settings.General.IgnoredInstances.Contains(instanceId, StringComparer.OrdinalIgnoreCase);
@@ -1646,22 +1748,22 @@ public sealed partial class HubRuntime : IAsyncDisposable
         Serilog.Log.Information("New {Name} port {Instance} can take settings from {From}", arrived.Nickname, arrived.InstanceId, twin.InstanceId);
     }
 
-    private bool TryAttachCorsairCable(LoadedModule module, PhysicalHidDevice hardware, HashSet<string> seen)
+    private bool TryAttachCable(LoadedModule module, PhysicalHidDevice hardware, HashSet<string> seen)
     {
         if (!module.IsHeadset() || !module.IsCable(hardware.ProductId))
             return false;
-        var host = FindCorsairHost(hardware, module);
+        var host = FindCableHost(hardware, module);
         if (host is null)
             return false;
         host.CableAttached = true;
         host.CableHardware = hardware;
         host.Present = true;
-        ApplyCorsairCableLink(host);
+        host.Present = true;
         seen.Add(host.Record.InstanceId);
         return true;
     }
 
-    private LiveDevice? FindCorsairHost(PhysicalHidDevice hardware, LoadedModule module)
+    private LiveDevice? FindCableHost(PhysicalHidDevice hardware, LoadedModule module)
     {
         var live = _live.FirstOrDefault(item =>
             item.Module.IsHeadset()
@@ -1700,11 +1802,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
         return live;
     }
 
-    private static void ApplyCorsairCableLink(LiveDevice device)
-    {
-        device.Present = true;
-    }
-
     public bool HasModule(string moduleId) =>
         Modules.Any(item => item.ModuleId.Equals(moduleId, StringComparison.OrdinalIgnoreCase));
 
@@ -1724,7 +1821,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         }
     }
 
-    private static bool ApplyOfficialName(DeviceRecord record, string maker, string official, PhysicalHidDevice hardware)
+    private static bool ApplyOfficialName(LoadedModule module, DeviceRecord record, string maker, string official, PhysicalHidDevice hardware)
     {
         var changed = false;
         if (!record.Manufacturer.Equals(maker, StringComparison.OrdinalIgnoreCase))
@@ -1733,13 +1830,13 @@ public sealed partial class HubRuntime : IAsyncDisposable
             changed = true;
         }
 
-        if (DeviceNaming.IsGeneric(record.Product) || string.IsNullOrWhiteSpace(record.Product))
+        if (module.IsStandIn(record.Product) || string.IsNullOrWhiteSpace(record.Product))
         {
             record.Product = official;
             changed = true;
         }
 
-        if (DeviceNaming.IsPlaceholder(record.Nickname, hardware.Product, hardware.BusReportedName))
+        if (module.IsStandIn(record.Nickname) || DeviceNaming.IsPlaceholder(record.Nickname, hardware.Product, hardware.BusReportedName))
         {
             record.Nickname = official;
             changed = true;
@@ -1774,9 +1871,9 @@ public sealed partial class HubRuntime : IAsyncDisposable
         {
         var running = SafeProcesses();
         var connected = _live.Select(item => item.Record.InstanceId).ToHashSet();
-        var extra = _modules?.Modules.SelectMany(item => item.VendorProcesses) ?? [];
-        var now = ManufacturerWatch.EvaluateScoped(running, Settings.Devices.Where(item => connected.Contains(item.InstanceId) || item.Enabled), connected, extra);
-        var ids = now.Select(item => item.Manufacturer).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var extra = _modules?.Modules.SelectMany(item => ManufacturerWatch.Owned(item.ModuleId, item.VendorProcesses)) ?? [];
+        var now = ManufacturerWatch.EvaluateScoped(running, Settings.Devices.Where(item => connected.Contains(item.InstanceId) || item.Enabled), extra);
+        var ids = now.Select(item => item.Product).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (!ids.SetEquals(previous))
         {
             if (ids.Count > 0 && previous.Count == 0)
@@ -1866,32 +1963,10 @@ public sealed partial class HubRuntime : IAsyncDisposable
     }
 
     private static bool AllowsWrites(LiveDevice device) =>
-        device.Module.UsesHid() || device.Module.IsCooler() || device.Module.IsGpu() || device.Module.IsSystem() || device.Module.IsMonitor();
+        device.Module.UsesHid() || ModuleParts.Driver(device.Module) is not null;
 
-    private static bool IsAllowedRequest(LoadedModule module, ProtocolRequest request)
-    {
-        if (module.UsesHid())
-            return true;
-        if (request.Kind == ReportKind.Nvapi)
-            return NvapiSession.IsAllowed(request.HostCall)
-                && (request.HostCall.EndsWith(".get", StringComparison.OrdinalIgnoreCase)
-                    || request.HostCall.Equals("cooler.set", StringComparison.OrdinalIgnoreCase));
-        if (request.Kind == ReportKind.System)
-            return HostService.IsAllowed(request.HostCall);
-        if (request.Kind == ReportKind.Monitor)
-            return MonitorSession.IsAllowed(request.HostCall);
-        if (request.Kind != ReportKind.UsbBulk || request.Buffer.Length == 0)
-            return false;
-        return AllowedAsetek(request.Buffer)
-            && (request.ExtraBuffers ?? []).All(AllowedAsetek);
-    }
-
-    private static bool AllowedAsetek(byte[] packet) =>
-        packet.Length > 0
-        && packet[0] is 0x14 or 0x13 or 0x11 or 0x10 or 0x23
-        && packet[0] != AsetekStore;
-
-    private const byte AsetekStore = 0x21;
+    private static bool IsAllowedRequest(LoadedModule module, ProtocolRequest request) =>
+        module.UsesHid() || ModuleParts.Driver(module)?.Allows(request) == true;
 
     private bool TryAcquireSession(LiveDevice device, out string? error)
     {
@@ -1928,12 +2003,11 @@ public sealed partial class HubRuntime : IAsyncDisposable
     {
         if (!UsesSharedVendorHid(device))
             return false;
-        var extra = _modules?.Modules.SelectMany(item => item.VendorProcesses) ?? [];
+        var extra = _modules?.Modules.SelectMany(item => ManufacturerWatch.Owned(item.ModuleId, item.VendorProcesses)) ?? [];
         return ManufacturerWatch.EvaluateScoped(
             SafeProcesses(),
             [device.Record],
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { device.Record.InstanceId },
-            extra).Any(item => item.Manufacturer.Equals(device.Record.Manufacturer, StringComparison.OrdinalIgnoreCase));
+            extra).Any(item => item.Concerns(device.Record));
     }
 
     private async Task WatchVendorSoftware(CancellationToken cancellationToken)
@@ -2034,30 +2108,10 @@ public sealed partial class HubRuntime : IAsyncDisposable
             return;
         if (device.HidRetryUtc > DateTime.UtcNow)
             return;
-        var transport = device.Module.Caps().Transport;
-        if (transport.Equals("usbxpress", StringComparison.OrdinalIgnoreCase))
+        if (!device.Module.UsesHid())
         {
-            OpenTransport(device, new UsbXpressSession(device.Hardware.VendorId, device.Hardware.ProductId, device.Hardware.Collections.FirstOrDefault()?.DevicePath));
-            return;
-        }
-
-        if (transport.Equals("nvapi", StringComparison.OrdinalIgnoreCase))
-        {
-            OpenTransport(device, new NvapiSession(device.Hardware.Product, GpuIndex(device.Hardware)));
-            return;
-        }
-
-        if (transport.Equals("system", StringComparison.OrdinalIgnoreCase))
-        {
-            OpenTransport(device, new SystemSession());
-            return;
-        }
-
-        if (transport.Equals("monitor", StringComparison.OrdinalIgnoreCase))
-        {
-            var path = device.Hardware.Collections.FirstOrDefault()?.DevicePath;
-            OpenTransport(device, new MonitorSession(device.Hardware.Serial,
-                string.IsNullOrWhiteSpace(path) ? device.Hardware.GroupId : path));
+            if (ModuleParts.Driver(device.Module) is { } driver)
+                OpenTransport(device, driver.Open(device.Hardware));
             return;
         }
 
@@ -2087,12 +2141,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         if (caps.BoomMute || caps.StatusReportId != 0)
             session.OnReport = report =>
             {
-                if (ModuleSurfaces.For(device.Module)?.TryApplyStatus(report, device.Snapshot) == true)
-                {
-                    if (device.Module.IsHeadset())
-                        NoteHeadsetLink(device);
-                }
-                else
+                if (ModuleParts.Surface(device.Module)?.TryApplyStatus(report, device.Snapshot) != true)
                 {
                     if (caps.ReadLink(report) is { } link)
                         device.Snapshot.Link = link;
@@ -2155,31 +2204,18 @@ public sealed partial class HubRuntime : IAsyncDisposable
             ProfileJson = profileDoc is null ? null : JsonSerializer.Serialize(profileDoc, HubJsonOptions.Indented),
             Unsolicited = device.Session?.Drain().ToList() ?? [],
             DeveloperMode = Settings.Security.DeveloperMode,
-            ListenerHeard = device.SpyHeard,
             Action = device.Module.IsSystem() ? SystemSection(_viewTab) : "apply",
             HostReportRateMs = HostEnergyRate(device, profileDoc),
         };
 
-        var mouseReady = device.Module.IsMouse()
-            && device.Snapshot.Values.TryGetValue("phase", out var phase)
-            && phase == "poll";
-        var rounds = device.Module.IsHeadset() ? 3 : mouseReady ? 1 : 4;
+        int Rounds() => device.Module.IsHeadset() ? 3 : device.Module.IsMouse() ? MousePace.Rounds(device.Snapshot) : 4;
         List<byte[]> pending = [];
-        for (var round = 0; round < rounds; round++)
+        for (var round = 0; round < Rounds(); round++)
         {
             var turn = await _modules.PollAsync(device.Module.ModuleId, context, cancellationToken).ConfigureAwait(false);
             if (turn is null)
                 return;
-            foreach (var line in turn.DebugLines)
-            {
-                if (line.Contains("host pipe", StringComparison.OrdinalIgnoreCase)
-                    || line.Contains("onboard macro", StringComparison.OrdinalIgnoreCase)
-                    || line.Contains("macros stored", StringComparison.OrdinalIgnoreCase)
-                    || line.Contains("wheel feature", StringComparison.OrdinalIgnoreCase))
-                    Serilog.Log.Information("[{Instance}] {Line}", device.Record.InstanceId, line);
-                else
-                    Serilog.Log.Debug("[{Instance}] {Line}", device.Record.InstanceId, line);
-            }
+            LogModuleLines(device, turn);
             device.OpaqueState = turn.OpaqueState ?? device.OpaqueState;
             if (!string.IsNullOrEmpty(turn.BackupDocument))
             {
@@ -2228,16 +2264,17 @@ public sealed partial class HubRuntime : IAsyncDisposable
             var finished = turn.Done;
             if (turn.Requests.Count == 0 || device.Session is null)
                 break;
-            context.Exchanges = await ExecuteAsync(device, turn.Requests).ConfigureAwait(false);
+            context.Exchanges = await ExecuteAsync(device, turn.Requests, cancellationToken).ConfigureAwait(false);
             pending = device.Session?.Drain().ToList() ?? [];
             context.Unsolicited = pending;
             context.OpaqueState = device.OpaqueState;
-            context.ListenerHeard = device.SpyHeard;
             if (finished)
                 break;
         }
 
-        if (pending.Count > 0 && device.Session is VendorHidSession hid)
+        // The last pass of a mouse reads these reports right here; queued again, they
+        // would count twice.
+        if (pending.Count > 0 && !device.Module.IsMouse() && device.Session is VendorHidSession hid)
             hid.Requeue(pending);
         if (device.Module.IsMouse() && context.Exchanges.Count > 0)
         {
@@ -2246,6 +2283,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
             var applied = await _modules.PollAsync(device.Module.ModuleId, context, cancellationToken).ConfigureAwait(false);
             if (applied?.Snapshot is not null)
             {
+                LogModuleLines(device, applied);
                 applied.Snapshot.Connected = device.Snapshot.Connected || applied.Snapshot.Connected;
                 device.OpaqueState = applied.OpaqueState ?? device.OpaqueState;
                 device.Snapshot = applied.Snapshot;
@@ -2254,11 +2292,40 @@ public sealed partial class HubRuntime : IAsyncDisposable
         }
     }
 
-    private async Task<List<ProtocolExchange>> ExecuteAsync(LiveDevice device, IReadOnlyList<ProtocolRequest> requests)
+    private static Serilog.ILogger LogFor(LiveDevice device) =>
+        device.Module.Caps().OnTrial ? HubLog.Trial : Serilog.Log.Logger;
+
+    private static void LogModuleLines(LiveDevice device, ModuleTurn turn)
+    {
+        foreach (var line in turn.DebugLines)
+        {
+            if (device.Module.Caps().OnTrial
+                || line.Contains("host pipe", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("onboard macro", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("macros stored", StringComparison.OrdinalIgnoreCase)
+                || line.Contains("wheel feature", StringComparison.OrdinalIgnoreCase))
+                LogFor(device).Information("[{Instance}] {Line}", device.Record.InstanceId, line);
+            else
+                Serilog.Log.Debug("[{Instance}] {Line}", device.Record.InstanceId, line);
+        }
+    }
+
+    private async Task<List<ProtocolExchange>> ExecuteAsync(LiveDevice device, IReadOnlyList<ProtocolRequest> requests, CancellationToken cancellationToken = default)
     {
         var results = new List<ProtocolExchange>();
+        var silent = 0;
         foreach (var request in requests)
         {
+            if (cancellationToken.IsCancellationRequested)
+                break;
+            // Waiting out every request of a batch would keep a mouse that was just
+            // switched on again waiting as well.
+            if (device.Module.IsMouse() && silent >= MousePace.SilentLimit)
+            {
+                results.Add(new ProtocolExchange { Id = request.Id, Error = "Not sent, the mouse does not answer." });
+                continue;
+            }
+
             if (device.Session is null)
             {
                 results.Add(new ProtocolExchange { Id = request.Id, Error = "No device session." });
@@ -2272,11 +2339,10 @@ public sealed partial class HubRuntime : IAsyncDisposable
             }
 
             var result = await Task.Run(() => device.Session.Transact(request)).ConfigureAwait(false);
-            if (device.Module.IsMouse() && request.Id is "spy-stop" or "host-mode" or "onboard-mode-set")
-                device.SpyHeard = false;
-            var rejected = result.Ok && HidppRejected(device, result.Response);
+            var rejected = result.Ok && Refused(device, result.Response);
             var ok = result.Ok && !rejected;
-            if (!ok && device.Module.IsMouse() && request.Id is not "battery")
+            silent = ok || rejected ? 0 : silent + 1;
+            if (!ok && !rejected && device.Module.IsMouse() && request.Id is not "battery")
             {
                 device.HidTimeouts++;
                 if (device.HidTimeouts == 2 || device.HidTimeouts % 30 == 0)
@@ -2332,7 +2398,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
                     "[{Instance}] {Purpose} failed: {Error} {Hex}{Repeats}",
                     device.Record.InstanceId,
                     request.Purpose,
-                    rejected ? "HID++ reject" : result.Message ?? "no reply",
+                    rejected ? "HID++ reject, code " + (result.Response.Length > 5 ? result.Response[5] : 0) : result.Message ?? "no reply",
                     result.Response.Length == 0 ? "" : Convert.ToHexString(result.Response),
                     repeats > 0 ? " (" + repeats + " more since the last report)" : "");
             else if (request.Kind is ReportKind.UsbBulk or ReportKind.UsbControl)
@@ -2347,7 +2413,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
                         Convert.ToHexString(request.Buffer),
                         result.Response.Length == 0 ? "ok" : Convert.ToHexString(result.Response));
                 else
-                    Serilog.Log.Information(
+                    LogFor(device).Information(
                         "[{Instance}] {Purpose} {Hex} -> {Reply}",
                         device.Record.InstanceId,
                         request.Purpose,
@@ -2514,41 +2580,17 @@ public sealed partial class HubRuntime : IAsyncDisposable
         Save();
     }
 
-    private static int GpuIndex(PhysicalHidDevice hardware)
+    private static bool Repair(LoadedModule module, DeviceRecord record)
     {
-        var id = hardware.GroupId;
-        if (!id.StartsWith("nvapi-", StringComparison.OrdinalIgnoreCase))
-            return 0;
-        var rest = id["nvapi-".Length..];
-        var dash = rest.IndexOf('-');
-        return dash > 0 && int.TryParse(rest[..dash], out var index) ? index : 0;
-    }
-
-    private static bool NormalizeCoolerPoll(DeviceRecord record)
-    {
-        if (!record.ModuleId.Equals("evga.clc", StringComparison.OrdinalIgnoreCase))
+        var stored = Stored(record);
+        if (ModuleParts.Driver(module)?.Repair(stored) != true)
             return false;
-        var changed = false;
-        if (record.PollMilliseconds == 1000)
-        {
-            record.PollMilliseconds = 250;
-            changed = true;
-        }
-
-        if (record.Nickname is "EVGA CLC" or "Asetek USB Device" or "690LC")
-        {
-            record.Nickname = "EVGA CLC 240";
-            changed = true;
-        }
-
-        if (record.Product is "EVGA CLC" or "Asetek USB Device" or "690LC")
-        {
-            record.Product = "EVGA CLC 240";
-            changed = true;
-        }
-
-        return changed;
+        (record.Nickname, record.Product, record.PollMilliseconds) = (stored.Nickname, stored.Product, stored.PollMilliseconds);
+        return true;
     }
+
+    private static StoredDevice Stored(DeviceRecord record) =>
+        new() { Nickname = record.Nickname, Product = record.Product, PollMilliseconds = record.PollMilliseconds };
 
     private static void NoteCpuTemp(LiveDevice device)
     {
@@ -2557,49 +2599,36 @@ public sealed partial class HubRuntime : IAsyncDisposable
             : "not read";
     }
 
-    private void NoteGpuZeroDb(LiveDevice device)
+    // Fans and pump follow the active profile from the first poll on. The module knows
+    // what it wrote last and only asks for a write when something has to change.
+    private void HoldCooling(LiveDevice device)
     {
-        if (!device.Module.IsGpu() || !device.Present || !device.ModuleActive)
+        if (!device.Module.IsGpu() && !device.Module.IsCooler())
             return;
-        var profile = ActiveProfile(device);
-        if (profile?.Settings.TryGetValue("gpuZeroDb", out var flag) != true || !HubJson.IsTrue(flag))
+        if (device.CoolingHeld || DateTime.UtcNow < device.NextHoldUtc || !device.Present || !device.ModuleActive || ActiveProfile(device) is null)
             return;
-        if (!device.Snapshot.Values.TryGetValue("gpuTemp", out var text) || !TryGpuTemp(text, out var temp) || temp < 70)
-            return;
-        UpdateSetting(device.Record.InstanceId, "gpuZeroDb", JsonSerializer.SerializeToElement(false));
-        UpdateSetting(device.Record.InstanceId, "gpuFanDuty", JsonSerializer.SerializeToElement(30));
-        Serilog.Log.Information("GPU 0 dB ended at {Temp} °C on {Name}", temp, device.Record.Nickname);
-        Observe(ApplyActiveAsync(device), "gpu 0db trip");
-    }
+        device.CoolingHeld = true;
+        device.NextHoldUtc = DateTime.UtcNow.AddSeconds(1);
+        Observe(Hold(), "cooling hold");
 
-    private void NoteGpuFollow(LiveDevice device)
-    {
-        if (!device.Module.IsGpu() || !device.Present || !device.ModuleActive)
-            return;
-        var profile = ActiveProfile(device);
-        if (profile is null)
-            return;
-        var zero = profile.Settings.TryGetValue("gpuZeroDb", out var flag) && HubJson.IsTrue(flag);
-        var mode = profile.Settings.TryGetValue("gpuFanMode", out var modeElement) && modeElement.ValueKind == JsonValueKind.String
-            ? modeElement.GetString() ?? ""
-            : "";
-        if (!zero && !mode.Equals("curve", StringComparison.OrdinalIgnoreCase))
-            return;
-        var temp = device.Snapshot.Values.TryGetValue("gpuTemp", out var text) ? text : "";
-        if (_gpuFollowTemp.TryGetValue(device.Record.InstanceId, out var last) && last == temp)
-            return;
-        _gpuFollowTemp[device.Record.InstanceId] = temp;
-        Observe(ApplyActiveAsync(device), "gpu follow");
-    }
-
-    private static bool TryGpuTemp(string text, out int tempC)
-    {
-        tempC = 0;
-        var digits = new string(text.TakeWhile(ch => char.IsDigit(ch) || ch is '-' or '.').ToArray());
-        if (!double.TryParse(digits, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var value))
-            return false;
-        tempC = (int)Math.Round(value);
-        return true;
+        async Task Hold()
+        {
+            try
+            {
+                var result = await ApplyActiveCore(device, "hold").ConfigureAwait(false);
+                if (result.Failed)
+                    device.NextHoldUtc = DateTime.UtcNow.AddSeconds(10);
+                var note = result.Failed ? "failed: " + result.Text : string.Join(", ", result.Parts);
+                if (note.Length == 0 || note == device.CoolingNote)
+                    return;
+                device.CoolingNote = note;
+                LogFor(device).Information("Cooling {Name}: {Note}", device.Record.Nickname, note);
+            }
+            finally
+            {
+                device.CoolingHeld = false;
+            }
+        }
     }
 
     private void NoteBattery(LiveDevice device)
@@ -2665,7 +2694,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
 
     private bool TryMouseButton(LiveDevice device, byte[] report)
     {
-        var surface = ModuleSurfaces.For(device.Module);
+        var surface = ModuleParts.Surface(device.Module);
         if (surface is null)
             return false;
         if (device.Snapshot.Values.TryGetValue("wheelFeature", out var wheelText)
@@ -2677,11 +2706,10 @@ public sealed partial class HubRuntime : IAsyncDisposable
                 ReplayWheel(device, wheelDelta);
                 return true;
             }
-
-            if (report.Length > 3 && report[2] == wheelIndex
-                && Interlocked.Increment(ref _wheelOther) <= 5)
-                Serilog.Log.Information("Wheel watch: undecoded wheel-feature report {Report}", Convert.ToHexString(report));
         }
+        // Not claimed: the module reads the same report in the poll this brings forward.
+        if (MousePace.IsReconnect(device.Snapshot, report))
+            device.NextPollUtc = DateTime.UtcNow;
         var spy = -1;
         if (device.Snapshot.Values.TryGetValue("spyIndex", out var text))
             int.TryParse(text, out spy);
@@ -2696,7 +2724,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
         {
             Interlocked.Increment(ref device.SpyReports);
             device.MouseSpyMask = mask;
-            device.SpyHeard = true;
         }
         var pressed = spyPressed.Where(name => name is not ("left" or "right")).ToList();
         var released = spyReleased.Where(name => name is not ("left" or "right")).ToList();
@@ -2876,46 +2903,18 @@ public sealed partial class HubRuntime : IAsyncDisposable
 
     public void NoteHeadsetButtons(byte mask)
     {
-        byte pressed;
-        byte released;
-        var now = DateTime.UtcNow;
-        bool mic;
-        bool wheelDown;
-        bool wheelUp;
-        bool wheelLong;
-        lock (_buttonGate)
+        switch (_headsetButtons.Note(mask, DateTime.UtcNow))
         {
-            pressed = (byte)((mask ^ _headsetButtons) & mask);
-            released = (byte)((mask ^ _headsetButtons) & _headsetButtons);
-            _headsetButtons = mask;
-            mic = (pressed & 0x08) != 0 && now - _lastMicUtc > TimeSpan.FromMilliseconds(300);
-            if (mic)
-                _lastMicUtc = now;
-            wheelDown = (pressed & 0x04) != 0;
-            if (wheelDown)
-            {
-                _wheelDownUtc = now;
-                _wheelLongSent = false;
-            }
-
-            wheelLong = (mask & 0x04) != 0 && !_wheelLongSent && now - _wheelDownUtc >= TimeSpan.FromMilliseconds(700);
-            if (wheelLong)
-            {
-                _wheelLongSent = true;
-                _lastWheelUtc = now;
-            }
-
-            wheelUp = (released & 0x04) != 0 && !_wheelLongSent && now - _lastWheelUtc > TimeSpan.FromMilliseconds(300);
-            if (wheelUp)
-                _lastWheelUtc = now;
+            case HeadsetPress.Mute:
+                Observe(HeadsetMicButtonAsync(), "headset mute button");
+                break;
+            case HeadsetPress.Action:
+                Observe(HeadsetActionButtonAsync(false), "headset action");
+                break;
+            case HeadsetPress.ActionHold:
+                Observe(HeadsetActionButtonAsync(true), "headset action hold");
+                break;
         }
-
-        if (mic)
-            Observe(HeadsetMicButtonAsync(), "headset mute button");
-        if (wheelLong)
-            Observe(HeadsetActionButtonAsync(true), "headset action hold");
-        else if (wheelUp)
-            Observe(HeadsetActionButtonAsync(false), "headset action");
     }
 
     public void RaisePrompt(string instanceId, string name)
@@ -2948,13 +2947,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
 
     public async Task HeadsetMicButtonAsync()
     {
-        lock (_buttonGate)
-        {
-            if (DateTime.UtcNow - _lastMicUtc < TimeSpan.FromMilliseconds(300))
-                return;
-            _lastMicUtc = DateTime.UtcNow;
-        }
-
         var device = HeadsetDevice();
         if (device is null)
             return;
@@ -2974,7 +2966,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
             return;
         if (device.Snapshot.Link is "starting")
             return;
-        var online = device.Present && CorsairAudio.LinkOnline(device.Snapshot.Link);
+        var online = device.Present && device.Snapshot.Link is "connected" or "wired";
         if (!online)
         {
             if (device.LinkDownSinceUtc == default)
@@ -3023,6 +3015,9 @@ public sealed partial class HubRuntime : IAsyncDisposable
         {
             device.BoomPending = boomUp;
             device.BoomPendingUtc = now;
+            // Look again as soon as the arm counts as settled, not at the next regular
+            // poll half a minute later.
+            device.NextPollUtc = now.AddSeconds(2.1);
             return;
         }
 
@@ -3083,13 +3078,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
 
     public async Task HeadsetActionButtonAsync(bool longPress)
     {
-        lock (_buttonGate)
-        {
-            if (DateTime.UtcNow - _lastWheelUtc < TimeSpan.FromMilliseconds(300))
-                return;
-            _lastWheelUtc = DateTime.UtcNow;
-        }
-
         var device = HeadsetDevice();
         if (device is null)
             return;
@@ -3167,15 +3155,13 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var effectsReady = false;
         string? effectsNote = null;
         if (surround && !EqualizerApo.InstalledOn(endpoint))
-            effectsReady = CorsairOutputEffects.Ensure(endpoint, out effectsNote);
+            (effectsReady, effectsNote) = ModuleParts.Surface(device.Module)?.EnableSurround(endpoint) ?? (false, null);
         var error = AudioEndpoints.SetSpeakerLayout(endpoint, surround, out var changed);
         if (error is not null)
             return action == "surround" ? error : null;
         if (changed || action == "surround")
             written.Add(surround ? "surround layout" : "stereo layout");
-        if (surround && effectsReady)
-            written.Add("Corsair Audio Output Effects");
-        else if (action == "surround" && !string.IsNullOrWhiteSpace(effectsNote))
+        if ((effectsReady || action == "surround") && !string.IsNullOrWhiteSpace(effectsNote))
             written.Add(effectsNote);
         // Every full apply re-checks the filter so a profile switch brings its own
         // curve; unchanged files are not rewritten.
@@ -3383,14 +3369,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var saved = ActiveProfile(device)?.Settings.TryGetValue("playbackEndpoint", out var stored) == true
             ? stored.GetString()
             : device.PlaybackEndpointId;
-        var match = AudioRouting.Resolve(
-            endpoints,
-            saved,
-            device.Record.Nickname,
-            device.Record.Product,
-            device.Hardware.Product,
-            device.Hardware.BusReportedName,
-            DeviceNaming.KnownModel(device.Hardware.VendorId, device.Hardware.ProductId));
+        var match = AudioRouting.Find(device, endpoints, saved);
         device.PlaybackEndpointId = match?.Id ?? "";
         return string.IsNullOrWhiteSpace(device.PlaybackEndpointId) ? null : device.PlaybackEndpointId;
     }
@@ -3401,14 +3380,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         var saved = ActiveProfile(device)?.Settings.TryGetValue("captureEndpoint", out var stored) == true
             ? stored.GetString()
             : null;
-        return AudioRouting.Resolve(
-            endpoints,
-            saved,
-            device.Record.Nickname,
-            device.Record.Product,
-            device.Hardware.Product,
-            device.Hardware.BusReportedName,
-            DeviceNaming.KnownModel(device.Hardware.VendorId, device.Hardware.ProductId))?.Id;
+        return AudioRouting.Find(device, endpoints, saved)?.Id;
     }
 
     private string? ProfileJsonForApply(LiveDevice device, ProfileDocument? profile)
@@ -3444,7 +3416,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
     private static int _wheelNotches;
     private static long _lastWheelTicks;
     private static int _replayedNotches;
-    private static int _wheelOther;
 
     // The same failing request (a sleeping mouse, an unplugged display) is
     // logged once, then at most every five minutes with a repeat count.
@@ -3468,8 +3439,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
         }
     }
 
-    // Physical wheel notches Windows received from a Logitech mouse (raw input, not
-    // DeviceHub's own injected wheel events). Diagnostic for the G604 wheel.
+    // Physical wheel notches Windows received from a mouse (raw input, not
+    // DeviceHub's own injected wheel events). A diagnostic for the wheel.
     public static void NoteHardwareWheel(short delta)
     {
         var count = Interlocked.Increment(ref _wheelNotches);
@@ -3484,6 +3455,8 @@ public sealed partial class HubRuntime : IAsyncDisposable
         if (DateTime.UtcNow < _macroWatchUtc)
             return;
         _macroWatchUtc = DateTime.UtcNow.AddMinutes(2);
+        if (!Serilog.Log.IsEnabled(Serilog.Events.LogEventLevel.Information))
+            return;
         var lastWheel = Interlocked.Read(ref _lastWheelTicks);
         Serilog.Log.Information("Wheel watch: {Count} native wheel notches since start, last {Age}; {Replayed} replayed by DeviceHub",
             Volatile.Read(ref _wheelNotches), Age(lastWheel == 0 ? default : new DateTime(lastWheel, DateTimeKind.Utc)),
@@ -3495,7 +3468,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
             var spy = device.Snapshot.Values.TryGetValue("spyIndex", out var spyText) ? spyText : "";
             string Val(string key) => device.Snapshot.Values.TryGetValue(key, out var text) ? text : "";
             Serilog.Log.Information(
-                "Macro watch {Name}: phase {Phase}, mode {Mode}, spy {Spy}, wheelNative {WheelNative} (idx {WheelIndex} mode {WheelMode}), mapOk {MapOk} {Map}, dump {Dump} [{DumpDiag}], slots {Slots}, hid quiet {Quiet}, paused {Paused}, foreground {Foreground}, last button {Button} {ButtonAge}, last macro {MacroAge}, HID timeouts {Timeouts}",
+                "Macro watch {Name}: phase {Phase}, mode {Mode}, spy {Spy}, wheelNative {WheelNative} (idx {WheelIndex} mode {WheelMode}), mapOk {MapOk} {Map}, dump {Dump} [{DumpDiag}], slots {Slots}, paused {Paused}, foreground {Foreground}, last button {Button} {ButtonAge}, last macro {MacroAge}, HID timeouts {Timeouts}",
                 device.Record.Nickname,
                 phase,
                 mode,
@@ -3508,7 +3481,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
                 Val("dumpComplete"),
                 Val("dumpDiag"),
                 Val("onboardSlotList"),
-                device.Snapshot.Values.TryGetValue("hidQuiet", out var quiet) ? quiet : "",
                 Settings.General.Paused,
                 ForegroundProcess.Name(),
                 string.IsNullOrWhiteSpace(device.LastButton) ? "none" : device.LastButton,
@@ -3633,25 +3605,39 @@ public sealed partial class HubRuntime : IAsyncDisposable
         }
     }
 
+    // The process ends right after this returns, so it has to wait here. Runs off
+    // the calling thread: the UI thread is blocked meanwhile.
+    public bool Shutdown(TimeSpan limit)
+    {
+        var finished = false;
+        try
+        {
+            finished = Task.Run(async () => await DisposeAsync().ConfigureAwait(false)).Wait(limit);
+        }
+        catch (AggregateException ex)
+        {
+            Serilog.Log.Warning(ex, "DeviceHub did not shut down cleanly.");
+        }
+
+        if (!finished)
+        {
+            Serilog.Log.Warning("DeviceHub shutdown was cut off after {Seconds} s", limit.TotalSeconds);
+            Serilog.Log.CloseAndFlush();
+        }
+
+        return finished;
+    }
+
     public async ValueTask DisposeAsync()
     {
         _stop.Cancel();
-        if (_loop is not null)
-        {
-            try { await _loop.ConfigureAwait(false); } catch { /* shutting down */ }
-        }
-        if (_vendorWatch is not null)
-        {
-            try { await _vendorWatch.ConfigureAwait(false); } catch { /* shutting down */ }
-        }
+        // Another device that hangs must not keep the mouse from getting its buttons.
+        try { await Task.WhenAll(_loop ?? Task.CompletedTask, _vendorWatch ?? Task.CompletedTask, _helperWatch ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(1.5)).ConfigureAwait(false); }
+        catch { /* shutting down */ }
 
-        foreach (var device in _live.Where(item => item.Module.IsMouse() && item.ModuleActive))
-        {
-            // Hand the buttons and the wheel back to the mouse, or it stays silent
-            // until it reconnects.
-            try { await StopMouseListenerAsync(device).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
-            catch (Exception ex) { Serilog.Log.Debug(ex, "Mouse listener was not stopped on exit"); }
-        }
+        await Task.WhenAll(_live.ToArray()
+            .Where(item => NeedsHandBack(item) && item.ModuleActive)
+            .Select(HandBackOnExitAsync)).ConfigureAwait(false);
 
         foreach (var device in _live)
         {
@@ -3962,199 +3948,30 @@ public static class Probe
             "## HID collections",
             "",
         };
+        var modules = Task.Run(async () =>
+        {
+            await using var supervisor = new ModuleSupervisor();
+            await supervisor.StartAsync(new SecuritySettings(), CancellationToken.None).ConfigureAwait(false);
+            return supervisor.Modules.ToList();
+        }).GetAwaiter().GetResult();
         var devices = HidEnumerator.Enumerate();
-        var g604 = 0;
-        var voids = 0;
-        var k200 = 0;
-        foreach (var device in devices)
+        var claimed = devices.Select(item => (Device: item, Module: ModuleDiscovery.Match(modules, item))).ToList();
+        foreach (var (device, module) in claimed)
         {
             var vendor = device.Collections.Any(item => item.Vendor);
-            var text = $"- {device.VendorId:X4}:{device.ProductId:X4} {device.Manufacturer} {device.Product} vendor={vendor} collections={device.Collections.Count}";
-            lines.Add(text);
-            if (device.VendorId == 0x046D && (device.ProductId is 0x4085 or 0xC539 || device.Product.Contains("G604", StringComparison.OrdinalIgnoreCase)))
-                g604++;
-            if (CorsairAudio.IsHeadset(device.VendorId, device.ProductId, device.Product))
-                voids++;
-            if (device.Product.Contains("K200", StringComparison.OrdinalIgnoreCase) || device.ProductId == 0x031D)
-                k200++;
-            if (device.VendorId is 0x046D or 0x1B1C)
-            {
+            lines.Add($"- {device.VendorId:X4}:{device.ProductId:X4} {device.Manufacturer} {device.Product} vendor={vendor} collections={device.Collections.Count}" + (module is null ? "" : " module=" + module.ModuleId));
+            if (module is not null)
                 lines.Add("  collections: " + string.Join(", ", device.Collections.Select(item => $"{item.UsagePage:X4}:{item.Usage:X4} in {item.InputLength} out {item.OutputLength}")));
-            }
         }
 
         lines.Add("");
         lines.Add("## Read-only handshake");
         lines.Add("");
-        foreach (var device in devices)
-        {
-            if (device.VendorId == 0x046D && device.ProductId == 0xC539)
-                lines.AddRange(HandshakeReceiver(device));
-            if (device.VendorId == 0x1B1C && device.ProductId == 0x0A51)
-                lines.AddRange(HandshakeVoid(device));
-        }
+        foreach (var (device, module) in claimed.Where(item => item.Module is not null))
+            lines.AddRange(ModuleParts.Surface(module!)?.Handshake(device, item => new VendorHidSession(item)) ?? []);
 
         lines.Add("");
-        lines.Add("## Targets");
-        lines.Add("");
-        lines.Add($"- G604 or Lightspeed receiver interfaces seen: {g604}. A C539 receiver is claimed only after its HID++ name contains G604. Duplicate mice need two receivers or one receiver and one Bluetooth radio.");
-        lines.Add($"- Corsair headset interfaces seen: {voids}.");
-        lines.Add($"- K200 interfaces seen: {k200}. Other keyboards are not claimed.");
-        lines.Add("");
-        lines.Add("## Not confirmed on hardware in this pass");
-        lines.Add("");
-        lines.Add("- G604 onboard writes. Format 3 button tables are read at offset 32. Slot bytes are not written yet.");
-        lines.Add("- Void auto-shutdown. No command is sent.");
-        lines.Add("- Wired Void sidetone when the wireless feature report is rejected.");
-        lines.Add("- Equalizer APO convolution. No commercial impulse response is bundled.");
-        if (g604 == 0)
-            lines.Add("- No G604 was connected, so HID++ readback was not captured.");
-        if (voids == 0)
-            lines.Add("- No Void headset was connected, so status, sidetone, and lights were not captured.");
-        if (k200 == 0)
-            lines.Add("- No K200 was connected. Software macros were not exercised on that keyboard.");
         lines.Add("- No update repository is configured. Signed Release checks run only after the Updates repository is set. Extra modules install from a .dhub file.");
         return string.Join(Environment.NewLine, lines) + Environment.NewLine;
-    }
-
-    private static IEnumerable<string> HandshakeReceiver(PhysicalHidDevice device)
-    {
-        var vendors = device.Collections.Where(item => item.Vendor && item.OutputLength >= 20).ToList();
-        if (vendors.Count == 0)
-            vendors = device.Collections.Where(item => item.Vendor && item.OutputLength >= 7).ToList();
-        if (vendors.Count == 0)
-            return ["- C539 has no vendor output collection."];
-        var lines = new List<string>();
-        foreach (var vendor in vendors)
-        {
-            using var session = new VendorHidSession(vendor);
-            if (!session.TryOpen())
-            {
-                lines.Add($"- C539 {vendor.UsagePage:X4}:{vendor.Usage:X4}: {session.OpenError}");
-                continue;
-            }
-
-            var answered = false;
-            foreach (var index in new byte[] { 0xFF, 0x01 })
-            {
-                foreach (var reportId in new byte[] { 0x10, 0x11 })
-                {
-                if ((reportId == 0x10 && vendor.OutputLength < 7) || (reportId == 0x11 && vendor.OutputLength < 20))
-                    continue;
-                var buffer = new byte[reportId == 0x10 ? 7 : 20];
-                buffer[0] = reportId;
-                    buffer[1] = index;
-                    buffer[2] = 0x00;
-                    buffer[3] = 0x18;
-                    var result = session.Transact(new DeviceHub.ModuleSdk.ProtocolRequest
-                    {
-                        Id = "probe-ping",
-                        Kind = DeviceHub.ModuleSdk.ReportKind.Output,
-                        Buffer = buffer,
-                        ResponseLength = buffer.Length,
-                        Purpose = "probe ping",
-                        TimeoutMs = 400,
-                    });
-                    var errorPacket = result.Ok && result.Response.Length > 2 && result.Response[2] == 0x8F;
-                    lines.Add(result.Ok
-                        ? $"- HID++ ping {vendor.UsagePage:X4}:{vendor.Usage:X4} report {reportId:X2} index {index:X2} {(errorPacket ? "error" : "answered")} {Convert.ToHexString(result.Response.Take(Math.Min(8, result.Response.Length)).ToArray())}"
-                        : $"- HID++ ping {vendor.UsagePage:X4}:{vendor.Usage:X4} report {reportId:X2} index {index:X2}: {result.Message}");
-                    answered |= result.Ok && !errorPacket;
-                    if (result.Ok && !errorPacket && reportId == 0x11 && index == 0x01)
-                        lines.Add(ReadReceiverName(session, index));
-                }
-            }
-
-            if (answered)
-                break;
-        }
-
-        return lines;
-    }
-
-    private static string ReadReceiverName(VendorHidSession session, byte index)
-    {
-        var lookup = new byte[20];
-        lookup[0] = 0x11;
-        lookup[1] = index;
-        lookup[3] = 0x08;
-        lookup[4] = 0x00;
-        lookup[5] = 0x05;
-        var feature = session.Transact(new DeviceHub.ModuleSdk.ProtocolRequest
-        {
-            Id = "probe-name-index",
-            Kind = DeviceHub.ModuleSdk.ReportKind.Output,
-            Buffer = lookup,
-            ResponseLength = 20,
-            Purpose = "probe name index",
-            TimeoutMs = 500,
-        });
-        if (!feature.Ok || feature.Response.Length < 5 || feature.Response[2] == 0x8F)
-            return "- Device name was not read.";
-        var nameIndex = feature.Response[4];
-        var query = new byte[20];
-        query[0] = 0x11;
-        query[1] = index;
-        query[2] = nameIndex;
-        query[3] = 0x18;
-        var name = session.Transact(new DeviceHub.ModuleSdk.ProtocolRequest
-        {
-            Id = "probe-name",
-            Kind = DeviceHub.ModuleSdk.ReportKind.Output,
-            Buffer = query,
-            ResponseLength = 20,
-            Purpose = "probe name",
-            TimeoutMs = 500,
-        });
-        if (!name.Ok || name.Response.Length < 6 || name.Response[2] == 0x8F)
-            return "- Device name was not read.";
-        var text = System.Text.Encoding.ASCII.GetString(name.Response, 4, name.Response.Length - 4).TrimEnd('\0', ' ');
-        return "- Paired device name: " + text;
-    }
-
-    private static IEnumerable<string> HandshakeVoid(PhysicalHidDevice device)
-    {
-        var vendors = device.Collections.Where(item => item.Vendor).ToList();
-        if (vendors.Count == 0)
-            return ["- 0A51 has no vendor collection."];
-        var lines = new List<string>();
-        foreach (var vendor in vendors)
-        {
-            using var session = new VendorHidSession(vendor);
-            if (!session.TryOpen())
-            {
-                lines.Add($"- 0A51 {vendor.UsagePage:X4}:{vendor.Usage:X4}: {session.OpenError}");
-                continue;
-            }
-
-            var output = new byte[Math.Max(vendor.OutputLength, 2)];
-            output[0] = 0xC9;
-            output[1] = 0x64;
-            var result = session.Transact(new DeviceHub.ModuleSdk.ProtocolRequest
-            {
-                Id = "probe-status",
-                Kind = DeviceHub.ModuleSdk.ReportKind.Output,
-                Buffer = output,
-                ResponseLength = 5,
-                Purpose = "probe status",
-                TimeoutMs = 700,
-            });
-            var report = result.Response;
-            if (report.Length < 5 || report[0] != 0x64)
-                report = session.Drain().FirstOrDefault(item => item.Length >= 5 && item[0] == 0x64) ?? report;
-            if (report.Length < 5 || report[0] != 0x64)
-            {
-                lines.Add($"- 0A51 {vendor.UsagePage:X4}:{vendor.Usage:X4} status: {result.Message ?? "no 0x64 report"}");
-                continue;
-            }
-
-            var capacity = report[2] & 0x7F;
-            var mic = (report[2] & 0x80) != 0;
-            var link = CorsairAudio.LinkName(report[3]);
-            lines.Add($"- Void status on {vendor.UsagePage:X4}:{vendor.Usage:X4}: battery {capacity}%, link {link}, micUp {mic}.");
-            break;
-        }
-
-        return lines;
     }
 }

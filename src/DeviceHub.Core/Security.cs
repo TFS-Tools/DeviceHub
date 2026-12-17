@@ -88,6 +88,29 @@ public static class PackageVerifier
         }
     }
 
+    // Modules from earlier installations. The file is put back to what was signed.
+    public static IReadOnlyList<(string Path, bool Trusted)> Installed(string folder, IEnumerable<string> trustedKeys, bool developerMode)
+    {
+        var found = new List<(string, bool)>();
+        if (!Directory.Exists(folder))
+            return found;
+        foreach (var package in Directory.EnumerateFiles(folder, "*.dll.dhub", SearchOption.AllDirectories))
+        {
+            if (TryVerify(package, trustedKeys, developerMode, out var reason) is not { } verified)
+            {
+                Serilog.Log.Warning("Installed module {Path} was skipped: {Reason}", package, reason);
+                continue;
+            }
+
+            var dll = package[..^".dhub".Length];
+            if (!File.Exists(dll) || !File.ReadAllBytes(dll).AsSpan().SequenceEqual(verified.Assembly))
+                File.WriteAllBytes(dll, verified.Assembly);
+            found.Add((dll, verified.SignatureTrusted));
+        }
+
+        return found;
+    }
+
     public static void WritePackage(string path, PackageManifest manifest, byte[] assembly, byte[] privateKey)
     {
         manifest.Sha256 = Convert.ToHexString(SHA256.HashData(assembly));
@@ -149,25 +172,5 @@ public static class ModulePathPolicy
             "DeviceHub",
             "modules"));
         return Path.GetFullPath(path).StartsWith(modulesRoot, StringComparison.OrdinalIgnoreCase);
-    }
-}
-
-public static class CollectionPolicy
-{
-    public static bool IsVendorUsage(ushort usagePage, ushort usage)
-    {
-        if (usagePage is >= 0xFF00 and <= 0xFFFF)
-            return true;
-        return false;
-    }
-
-    public static bool IsProtectedInput(ushort usagePage, ushort usage) =>
-        usagePage == 0x0001 && usage is 0x0002 or 0x0006 or 0x0007;
-
-    public static void EnsureVendorOpen(ushort usagePage, ushort usage)
-    {
-        if (IsProtectedInput(usagePage, usage) || !IsVendorUsage(usagePage, usage))
-            throw new InvalidOperationException(
-                $"Refusing to open HID collection usage page 0x{usagePage:X4} usage 0x{usage:X4} for read/write.");
     }
 }

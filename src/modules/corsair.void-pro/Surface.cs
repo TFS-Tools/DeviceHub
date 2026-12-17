@@ -4,13 +4,17 @@ namespace DeviceHub.Modules.VoidPro;
 
 public sealed class VoidSurface : ModuleSurface
 {
-    private static readonly int[] ProductIds =
-    [
-        0x0A14, 0x0A16, 0x0A17, 0x0A18, 0x0A1A, 0x0A1D, 0x0A1E, 0x0A1F,
-        0x0A2B, 0x0A38, 0x0A4F, 0x0A50, 0x0A51, 0x0A52, 0x0A55, 0x0A56, 0x0A75,
-        0x0A3D, 0x0A3E, 0x0A40, 0x0A42, 0x0A64, 0x0A69, 0x0A6B,
-        0x1B1C, 0x1B23, 0x1B27, 0x1B29, 0x1B2A,
-    ];
+    public override IReadOnlyList<string> Pictures(string? viewId, string product) =>
+        [viewId is "top" or "side" or "front" ? "void-elite-side.png" : "void-elite.png"];
+
+    public override string? PromptFolder { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Corsair", "Corsair iCUE5 Software", "sounds", "default");
+
+    public override (bool Ready, string? Note) EnableSurround(string endpointId) =>
+        SurroundEffects.Ensure(endpointId, out var note) ? (true, "Corsair Audio Output Effects") : (false, note);
+
+    public override IEnumerable<string> Handshake(PhysicalHidDevice device, Func<HidCollectionInfo, IProtocolSession> open) =>
+        device.ProductId == 0x0A51 ? VoidPro.Handshake.Headset(device, open) : [];
 
     public override string? ControlLabel(string controlId) => controlId switch
     {
@@ -182,8 +186,8 @@ public sealed class VoidSurface : ModuleSurface
         var right = Preview(settings, time, 1);
         var frames = new List<ProtocolRequest>();
         if (sendMode)
-            frames.Add(SoftwareMode());
-        frames.Add(LampPairs(left.R, left.G, left.B, right.R, right.G, right.B));
+            frames.Add(VoidProModule.SoftwareMode());
+        frames.Add(VoidProModule.LampPairs(left.R, left.G, left.B, right.R, right.G, right.B));
         return frames;
     }
 
@@ -192,7 +196,7 @@ public sealed class VoidSurface : ModuleSurface
 
     private static bool Matches(string devicePath) =>
         devicePath.Contains("VID_1B1C", StringComparison.OrdinalIgnoreCase)
-        && ProductIds.Any(id => devicePath.Contains("PID_" + id.ToString("X4"), StringComparison.OrdinalIgnoreCase));
+        && VoidFacts.ProductIds.Any(id => devicePath.Contains("PID_" + id.ToString("X4"), StringComparison.OrdinalIgnoreCase));
 
     private static string Mode(IReadOnlyDictionary<string, string> settings)
     {
@@ -331,28 +335,6 @@ public sealed class VoidSurface : ModuleSurface
             _ => (c, 0, x),
         };
         return ((byte)(rgb.R * 255), (byte)(rgb.G * 255), (byte)(rgb.B * 255));
-    }
-
-    private static ProtocolRequest SoftwareMode() => new()
-    {
-        Id = "lights-mode",
-        Kind = ReportKind.Output,
-        Buffer = [0xC8, 0x01, 0x00],
-        Purpose = "stop headset effect",
-    };
-
-    private static ProtocolRequest LampPairs(byte red, byte green, byte blue, byte red2, byte green2, byte blue2)
-    {
-        var buffer = new byte[20];
-        buffer[0] = 0xCB;
-        new byte[] { 0x06, 0x1C, red, 0x16, green, 0x17, blue, 0x1D, red2, 0x18, green2, 0x19, blue2 }.CopyTo(buffer, 1);
-        return new ProtocolRequest
-        {
-            Id = "lights-color",
-            Kind = ReportKind.Output,
-            Buffer = buffer,
-            Purpose = "headset lamps",
-        };
     }
 
     private static string Text(IReadOnlyDictionary<string, string> settings, string key, string fallback) =>

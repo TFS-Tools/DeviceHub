@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -24,12 +25,17 @@ internal static class Dispatcher
 
     public static readonly string[] Calls =
     [
-        "ping", "caps", "system.get", "system.cpu", "system.memory", "system.board", "system.os", "system.disks", "cpu.temp", "gpu.fan.set", "script.run", "file.write", "input.wheel", "codeshell.start",
+        "ping", "caps", "system.get", "system.cpu", "system.memory", "system.board", "system.os", "system.disks", "cpu.temp", "gpu.fan.set", "gpu.fan.guard", "script.run", "file.write", "input.wheel", "codeshell.start", "stop",
     ];
 
     public static volatile string CpuText = "";
+    public static volatile bool Stopping;
+    // When somebody last asked for a sensor, and the signal to read them again.
+    public static long SensorsAsked = Environment.TickCount64;
+    public static readonly AutoResetEvent Wake = new(false);
     public static volatile string InventoryJson = "{}";
     public static IList<IHardware>? Sensors;
+    private static readonly FanGuard Fans = new((index, name) => GpuFans.Apply(true, 0, index, name));
 
     // Older builds exchanged everything through files in the app folder; the
     // app must not mistake those leftovers for a live host.
@@ -46,11 +52,29 @@ internal static class Dispatcher
         }
     }
 
+    // Nobody is looking: the sensors rest.
+    public const int SensorsIdleMs = 10_000;
+    public static bool SensorsWanted => Environment.TickCount64 - Interlocked.Read(ref SensorsAsked) <= SensorsIdleMs;
+
     public static void Start()
     {
         for (var i = 0; i < 4; i++)
             new Thread(Serve) { IsBackground = true, Name = "SystemHost pipe " + i }.Start();
+        new Thread(GuardFans) { IsBackground = true, Name = "SystemHost fan guard" }.Start();
     }
+
+    private static void GuardFans()
+    {
+        while (true)
+        {
+            try { Fans.Check(); } catch { }
+            Thread.Sleep(1000);
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(SafeHandle pipe, out uint processId);
 
     // One request per connection: a JSON line in, a JSON line out. Only the
     // signed-in user (the same account that elevated this host) may connect.
@@ -67,7 +91,8 @@ internal static class Dispatcher
                     PipeName, PipeDirection.InOut, 4, PipeTransmissionMode.Byte, PipeOptions.None, 0, 0, security);
                 pipe.WaitForConnection();
                 using var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, leaveOpen: true);
-                var reply = Answer(reader.ReadLine());
+                var client = GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var processId) ? (int)processId : 0;
+                var reply = Answer(reader.ReadLine(), client);
                 pipe.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(reply) + "\n"));
                 pipe.Flush();
                 pipe.WaitForPipeDrain();
@@ -79,7 +104,7 @@ internal static class Dispatcher
         }
     }
 
-    private static Reply Answer(string? json)
+    private static Reply Answer(string? json, int client)
     {
         try
         {
@@ -87,7 +112,7 @@ internal static class Dispatcher
             var root = doc.RootElement;
             var seq = root.TryGetProperty("seq", out var seqEl) && seqEl.TryGetInt64(out var number) ? number : 0;
             var call = root.TryGetProperty("call", out var callEl) ? callEl.GetString() ?? "" : "";
-            var reply = Handle(call, root, InventoryJson, CpuText);
+            var reply = Handle(call, root, InventoryJson, CpuText, client);
             reply.Seq = seq;
             return reply;
         }
@@ -97,10 +122,25 @@ internal static class Dispatcher
         }
     }
 
-    private static Reply Handle(string call, JsonElement root, string inventoryJson, string cpuText)
+    private static Reply Handle(string call, JsonElement root, string inventoryJson, string cpuText, int client)
     {
         if (call.Equals("ping", StringComparison.OrdinalIgnoreCase))
             return Ok("pong");
+        if (call.Equals("stop", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Fans.Watching)
+                return new Reply { Error = "The fans are being watched." };
+            Stopping = true;
+            Wake.Set();
+            return Ok("ok");
+        }
+
+        if (call.StartsWith("system.", StringComparison.OrdinalIgnoreCase) || call.Equals("cpu.temp", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Environment.TickCount64 - Interlocked.Exchange(ref SensorsAsked, Environment.TickCount64) > SensorsIdleMs)
+                Wake.Set();
+        }
+
         if (call.Equals("caps", StringComparison.OrdinalIgnoreCase))
             return Ok(JsonSerializer.Serialize(new { calls = Calls, modules = Array.Empty<string>() }));
         if (call.Equals("system.get", StringComparison.OrdinalIgnoreCase))
@@ -109,16 +149,18 @@ internal static class Dispatcher
             return Ok(Inventory.Section(Sensors, call["system.".Length..]));
         if (call.Equals("cpu.temp", StringComparison.OrdinalIgnoreCase))
             return Ok(cpuText);
-        if (call.Equals("gpu.fan.set", StringComparison.OrdinalIgnoreCase))
+        // "gpu.fan.guard" is for a program that writes the fans itself.
+        var setFans = call.Equals("gpu.fan.set", StringComparison.OrdinalIgnoreCase);
+        if (setFans || call.Equals("gpu.fan.guard", StringComparison.OrdinalIgnoreCase))
         {
             var auto = root.TryGetProperty("auto", out var autoEl) && autoEl.ValueKind == JsonValueKind.True;
             var duty = root.TryGetProperty("duty", out var dutyEl) && dutyEl.TryGetInt32(out var percent) ? percent : 0;
             var index = root.TryGetProperty("index", out var indexEl) && indexEl.TryGetInt32(out var gpuIndex) ? gpuIndex : 0;
             var name = root.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
-            var status = GpuFans.Apply(auto, duty, index, name);
+            var status = Fans.Write(auto, index, name, client, () => setFans ? GpuFans.Apply(auto, duty, index, name) : 0);
             return status == 0
                 ? new Reply { Ok = true, Status = status, Body = JsonSerializer.Serialize(new { auto, duty, applied = true }) }
-                : new Reply { Status = status, Error = "gpu.fan.set failed " + status };
+                : new Reply { Status = status, Error = call + " failed " + status };
         }
 
         if (call.Equals("script.run", StringComparison.OrdinalIgnoreCase))

@@ -12,6 +12,7 @@ public static class SystemFacts
     public static ModuleCapabilities Capabilities() => new()
     {
         Role = "system",
+        Helper = HelperUse.Always, // reads the sensors
         Transport = "system",
         NeedsVendorSession = true,
         InterpretsReports = true,

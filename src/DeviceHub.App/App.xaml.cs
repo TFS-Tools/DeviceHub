@@ -91,6 +91,12 @@ public partial class App : System.Windows.Application
 
         var window = new MainWindow();
         MainWindow = window;
+        // After a crash nobody would look after the fans and the mouse buttons.
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            Serilog.Log.Fatal(args.ExceptionObject as Exception, "DeviceHub crashed.");
+            window.ReleaseDevices();
+        };
         window.Show();
         try
         {
@@ -102,6 +108,14 @@ public partial class App : System.Windows.Application
             MessageBox.Show("DeviceHub could not start.\n" + ex.Message, "DeviceHub", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
+    }
+
+    // Windows may end the process before OnExit runs.
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        base.OnSessionEnding(e);
+        if (!e.Cancel && MainWindow is MainWindow window)
+            window.ShutdownHub();
     }
 
     protected override void OnExit(ExitEventArgs e)

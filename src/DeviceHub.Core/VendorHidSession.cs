@@ -18,6 +18,7 @@ public sealed class VendorHidSession : IProtocolSession
     private int _lastError;
     private int _lost;
     private int _readMisses;
+    private int _softwareId;
 
     public VendorHidSession(HidCollectionInfo collection, HidCollectionInfo? features = null)
     {
@@ -29,7 +30,6 @@ public sealed class VendorHidSession : IProtocolSession
     }
 
     public bool IsOpen => _stream is not null && _lost == 0;
-    public bool ReaderStalled => _lost != 0 || _reader is not { IsCompleted: false } || _readMisses >= 40;
 
     public static bool IsTransportLost(int error) =>
         error is 2 or 6 or 433;
@@ -127,7 +127,14 @@ public sealed class VendorHidSession : IProtocolSession
                     : request.Kind == DeviceHub.ModuleSdk.ReportKind.Output
                         ? _collection.OutputLength
                         : _collection.InputLength);
-                Serilog.Log.Verbose("HID {Kind} {Purpose} {Hex}", request.Kind, request.Purpose, Convert.ToHexString(request.Buffer));
+                if (_collection.VendorId == 0x046D && request.Kind == DeviceHub.ModuleSdk.ReportKind.Output && request.ResponseLength > 0)
+                {
+                    _softwareId = NextSoftwareId(_softwareId);
+                    StampSoftwareId(buffer, _softwareId);
+                    DropLateReplies();
+                }
+
+                Serilog.Log.Verbose("HID {Kind} {Purpose} {Hex}", request.Kind, request.Purpose, Convert.ToHexString(buffer));
 
                 bool ok;
                 if (request.Kind == DeviceHub.ModuleSdk.ReportKind.FeatureSet)
@@ -166,7 +173,7 @@ public sealed class VendorHidSession : IProtocolSession
                 {
                     if (_unsolicited.TryDequeue(out var queued))
                     {
-                        if (Matches(request, queued))
+                        if (Matches(buffer, request.ResponseId, queued))
                         {
                             foreach (var item in skipped)
                                 _unsolicited.Enqueue(item);
@@ -233,27 +240,63 @@ public sealed class VendorHidSession : IProtocolSession
         return HidNative.WriteFile(handle, buffer, buffer.Length, out _, IntPtr.Zero);
     }
 
-    public static bool Matches(ProtocolRequest request, byte[] queued)
+    public static bool Matches(ProtocolRequest request, byte[] queued) =>
+        Matches(request.Buffer, request.ResponseId, queued);
+
+    private static bool Matches(byte[] sent, byte responseId, byte[] queued)
     {
-        if (request.Buffer.Length == 0 || queued.Length == 0)
+        if (sent.Length == 0 || queued.Length == 0)
             return false;
-        var expected = request.ResponseId != 0 ? request.ResponseId : request.Buffer[0];
+        var expected = responseId != 0 ? responseId : sent[0];
         if (queued[0] != expected)
             return false;
         if (queued[0] is 0x10 or 0x11 or 0x12)
-            return IsHidppReply(request.Buffer, queued);
+            return IsHidppReply(sent, queued);
         return true;
     }
 
+    // Byte 3 carries the function and the software id of the request. Both must
+    // come back, or a reply that missed its own timeout answers the next request.
     public static bool IsHidppReply(byte[] request, byte[] response)
     {
-        if (request.Length < 4 || response.Length < 4)
+        if (request.Length < 4 || response.Length < 5)
             return false;
         if (response[1] != request[1])
             return false;
         if (response[2] is 0x8F or 0xFF)
-            return response[3] == request[2];
-        return response[2] == request[2] && (response[3] & 0xF0) == (request[3] & 0xF0);
+            return response[3] == request[2] && response[4] == request[3];
+        return response[2] == request[2] && response[3] == request[3];
+    }
+
+    // 0 marks an event the mouse sends by itself, so requests use 1 to 15.
+    public static int NextSoftwareId(int current) => current is < 1 or >= 15 ? 1 : current + 1;
+
+    // Only HID++ 2.0 feature requests have a software id. In a receiver register
+    // request (0x80 and up) the same byte is the register address.
+    public static void StampSoftwareId(byte[] buffer, int softwareId)
+    {
+        if (buffer.Length > 3 && buffer[0] is 0x10 or 0x11 or 0x12 && buffer[2] < 0x80 && (buffer[3] & 0x0F) != 0)
+            buffer[3] = (byte)((buffer[3] & 0xF0) | softwareId);
+    }
+
+    // A reply nobody waits for any more. Events have software id 0, and receiver
+    // notifications (short reports, 0x40 and up) are not replies.
+    public static bool IsLateReply(byte[] report)
+    {
+        if (report.Length < 5 || report[0] is not (0x10 or 0x11 or 0x12))
+            return false;
+        if (report[2] is 0x8F or 0xFF)
+            return true;
+        return report[0] != 0x10 && report[2] < 0x80 && (report[3] & 0x0F) != 0;
+    }
+
+    private void DropLateReplies()
+    {
+        for (var left = _unsolicited.Count; left > 0 && _unsolicited.TryDequeue(out var report); left--)
+        {
+            if (!IsLateReply(report))
+                _unsolicited.Enqueue(report);
+        }
     }
 
     private byte[] Fit(byte[] source, int length)
@@ -271,7 +314,6 @@ public sealed class VendorHidSession : IProtocolSession
         if (stream is null)
             return;
         var length = Math.Max(_collection.InputLength, 8);
-        var emptyReads = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
             var buffer = new byte[length];
@@ -308,15 +350,11 @@ public sealed class VendorHidSession : IProtocolSession
 
             if (read <= 0)
             {
-                if (++emptyReads >= 8)
-                    emptyReads = 0;
-
                 try { await Task.Delay(50, cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
                 continue;
             }
 
-            emptyReads = 0;
             _readMisses = 0;
 
             var report = buffer.Take(read).ToArray();

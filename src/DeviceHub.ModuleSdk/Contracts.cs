@@ -99,6 +99,10 @@ public sealed class VendorProcessName
     public string ImageName { get; set; } = "";
     public bool BlocksDeviceAccess { get; set; } = true;
     public string Manufacturer { get; set; } = "";
+    // What goes wrong while both programs run. Empty: the program holds the device.
+    public string Effect { get; set; } = "";
+    // Filled in by the hub: only this module's devices are affected.
+    public string ModuleId { get; set; } = "";
 }
 
 public sealed class FeatureCatalog
@@ -111,6 +115,8 @@ public sealed class FeaturePage
     public string Id { get; set; } = "";
     public string Title { get; set; } = "";
     public List<SettingField> Fields { get; set; } = [];
+    // The page is hidden until the device has reported this key as "true".
+    public string NeedsValue { get; set; } = "";
 }
 
 public sealed class SettingField
@@ -198,11 +204,13 @@ public sealed class ModuleCapabilities
     public string Transport { get; set; } = "hid";
     public bool NeedsVendorSession { get; set; } = true;
     public bool InterpretsReports { get; set; }
+    // New and not yet confirmed on the real device: the hub writes its details to the
+    // log. Without it only warnings and errors are written.
+    public bool OnTrial { get; set; }
     public bool BoomMute { get; set; }
     public bool SoftwareLamps { get; set; }
     public bool HostEnergy { get; set; }
     public bool ClaimsKeyboardHook { get; set; }
-    public string ImportKind { get; set; } = "";
     public string ImportLabel { get; set; } = "";
     public int PreferredOutputLength { get; set; }
     public int[] VendorUsagePages { get; set; } = [];
@@ -215,6 +223,14 @@ public sealed class ModuleCapabilities
     public Dictionary<string, string> HostActions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<DeviceFamilyHint> Families { get; set; } = [];
     public List<KnownProductHint> KnownProducts { get; set; } = [];
+    // How the module uses the elevated helper. Windows asks for permission when it starts.
+    public HelperUse Helper { get; set; }
+    // The module covers many models, so the device's own name is better than the module's.
+    public bool ReportsModel { get; set; }
+    // Names from earlier versions and stand-ins. They are replaced once the model is known.
+    public string[] OldNames { get; set; } = [];
+    // Devices that only exist in software, made by the maker's program.
+    public DeviceFamilyHint VirtualDevices { get; set; } = new();
     public byte StatusReportId { get; set; }
     public int BoomByteIndex { get; set; }
     public byte BoomMicUpMask { get; set; }
@@ -235,6 +251,15 @@ public interface ICodeShellWorker
     string Handle(string requestJson);
 }
 
+public enum HelperUse
+{
+    None,
+    // Started with the first call and kept while the module is on.
+    Sometimes,
+    // Started together with the module.
+    Always,
+}
+
 public sealed class DeviceFamilyHint
 {
     public string Key { get; set; } = "";
@@ -253,6 +278,22 @@ public sealed class KnownProductHint
 
 public class ModuleSurface
 {
+    // File paths or names of embedded resources, the best picture first. An empty
+    // view asks for the picture of the device card.
+    public virtual IReadOnlyList<string> Pictures(string? viewId, string product) => [];
+
+    // Where the maker's program keeps its voice prompts.
+    public virtual string? PromptFolder => null;
+
+    // The device answered, but with an error message.
+    public virtual bool Refused(byte[] response) => false;
+
+    // Turns on the surround effect of the maker's driver. The note tells what happened.
+    public virtual (bool Ready, string? Note) EnableSurround(string endpointId) => (false, null);
+
+    // A read-only greeting for the hardware report.
+    public virtual IEnumerable<string> Handshake(PhysicalHidDevice device, Func<HidCollectionInfo, IProtocolSession> open) => [];
+
     public virtual string? ControlLabel(string controlId) => null;
 
     public virtual bool OwnsInputPath(string devicePath) => false;

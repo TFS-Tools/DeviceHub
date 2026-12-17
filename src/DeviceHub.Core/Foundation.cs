@@ -10,16 +10,29 @@ public static class HubLog
     private const int KeepRows = 20000;
     public static LoggingLevelSwitch LevelSwitch { get; } = new(LogEventLevel.Debug);
 
+    // For functions that are new and not yet confirmed on the real device. Once they
+    // work, log through Serilog.Log instead: there only warnings reach the disk.
+    public static ILogger Trial { get; private set; } = Serilog.Core.Logger.None;
+
+    internal static bool Writes(LogEventLevel entry, bool trial) =>
+        entry >= LevelSwitch.MinimumLevel || (trial && entry >= LogEventLevel.Information);
+
     public static void Start(LoggingSettings settings)
     {
+        settings.Upgrade();
         LevelSwitch.MinimumLevel = Parse(settings.Level);
         Log.Logger = new LoggerConfiguration()
             .MinimumLevel.ControlledBy(LevelSwitch)
             .Enrich.FromLogContext()
             .WriteTo.Sink(new SqliteLogSink())
             .CreateLogger();
+        Trial = new LoggerConfiguration()
+            .MinimumLevel.Verbose()
+            .Filter.ByIncludingOnly(entry => Writes(entry.Level, trial: true))
+            .WriteTo.Sink(new SqliteLogSink())
+            .CreateLogger();
 
-        Log.Information("DeviceHub log started. Level {Level}.", settings.Level);
+        Trial.Information("DeviceHub log started. Level {Level}.", settings.Level);
     }
 
     public static void SetLevel(string level)
@@ -229,8 +242,18 @@ public static class SingleInstance
 
 public sealed class LoggingSettings
 {
-    public string Level { get; set; } = "Debug";
+    public string Level { get; set; } = "Warning";
     public int RetainedFiles { get; set; } = 7;
+    public int Version { get; set; }
+
+    // Before version 1 everything was written by default.
+    public void Upgrade()
+    {
+        if (Version >= 1)
+            return;
+        Level = "Warning";
+        Version = 1;
+    }
 }
 
 public sealed class GeneralSettings
@@ -298,6 +321,10 @@ public sealed class SecuritySettings
     public bool DeveloperMode { get; set; }
     public bool RawConsoleEnabled { get; set; }
     public List<string> TrustedPublicKeys { get; set; } = [];
+
+    // The user's keys and DeviceHub's own.
+    public IReadOnlyList<string> Keys() =>
+        FirstPartyKey.PublicKey.Length == 32 ? [.. TrustedPublicKeys, Convert.ToBase64String(FirstPartyKey.PublicKey)] : TrustedPublicKeys;
 }
 
 public sealed class DeviceRecord
@@ -389,16 +416,6 @@ public static class SettingsStore
             command.ExecuteNonQuery();
         });
     }
-}
-
-public static class HubJsonOptions
-{
-    public static readonly JsonSerializerOptions Indented = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true,
-    };
 }
 
 public static class StartupRegistration

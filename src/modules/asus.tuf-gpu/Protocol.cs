@@ -34,7 +34,7 @@ public static class GpuProtocol
             return tempC >= TufGpuFacts.ZeroDbLimitC ? TufGpuFacts.FanMin : TufGpuFacts.FanOff;
         var mode = ReadString(settings, "gpuFanMode", HasCurve(settings) ? "curve" : "static");
         if (mode is "static" or "flat")
-            return ClampDuty(ReadInt(settings, "gpuFanDuty", ReadInt(settings, "fanDuty", 40)), allowOff: true);
+            return ClampDuty(ReadInt(settings, "gpuFanDuty", ReadInt(settings, "fanDuty", 40)), tempC < TufGpuFacts.ZeroDbLimitC);
         return CurveDuty(ReadCurve(settings), tempC);
     }
 
@@ -98,12 +98,16 @@ public static class GpuProtocol
             TimeoutMs = 1200,
         };
 
-    public static ProtocolRequest SetCoolers(IReadOnlyList<int> duties) =>
+    public static ProtocolRequest SetCoolers(IReadOnlyList<int> duties, string purpose = "set GPU fan duty") =>
         Call("cooler.set", new
         {
             auto = false,
             levels = duties.Select(duty => ClampDuty(duty, allowOff: duty <= 0)).ToArray(),
-        }, "set GPU fan duty");
+        }, purpose);
+
+    // The graphics card runs its fans itself again.
+    public static ProtocolRequest SetAutomatic() =>
+        Call("cooler.set", new { auto = true, levels = Array.Empty<int>() }, "set GPU fans to automatic");
 
     public static bool IsDenied(string hostCall) =>
         hostCall.Contains("voltage", StringComparison.OrdinalIgnoreCase)

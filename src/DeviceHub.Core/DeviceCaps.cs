@@ -83,6 +83,23 @@ public static class DeviceCaps
         return null;
     }
 
+    // A name that says nothing about the model.
+    public static bool IsStandIn(this LoadedModule module, string? name) =>
+        DeviceNaming.IsGeneric(name) || module.Caps().OldNames.Contains(name!.Trim(), StringComparer.OrdinalIgnoreCase);
+
+    public static bool IsVirtual(this LoadedModule module, int vendorId, int productId, params string?[] names)
+    {
+        var known = module.Caps().VirtualDevices;
+        return module.Caps().KnownProducts.Any(item => item.VendorId == vendorId) && known.ProductIds.Contains(productId)
+            || names.Any(name => !string.IsNullOrWhiteSpace(name) && known.NameContains.Any(token => name.Contains(token, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    public static bool IsVirtual(this LoadedModule module, DeviceRecord record) =>
+        module.IsVirtual(record.VendorId, record.ProductId, record.Product, record.Nickname, record.InstanceId);
+
+    public static bool IsVirtual(this LoadedModule module, PhysicalHidDevice hardware) =>
+        module.IsVirtual(hardware.VendorId, hardware.ProductId, hardware.Product, hardware.BusReportedName, hardware.Collections.FirstOrDefault()?.InstanceId);
+
     public static string? HostAction(this LoadedModule module, string controlId) =>
         module.Caps().HostActions.TryGetValue(controlId, out var action) ? action : null;
 

@@ -2,25 +2,6 @@ using System.Runtime.InteropServices;
 
 namespace DeviceHub.Core;
 
-public sealed class DisplayModeOption
-{
-    public int Width { get; init; }
-    public int Height { get; init; }
-    public int Refresh { get; init; }
-    public string Label => Width + " × " + Height + " @ " + Refresh + " Hz";
-}
-
-public sealed class DisplayState
-{
-    public int X { get; init; }
-    public int Width { get; init; }
-    public int Height { get; init; }
-    public int Refresh { get; init; }
-    public bool Hdr { get; init; }
-    public bool HdrSupported { get; init; }
-    public List<DisplayModeOption> Modes { get; init; } = [];
-}
-
 public static class WindowsDisplay
 {
     private const int EnumCurrentSettings = -1;

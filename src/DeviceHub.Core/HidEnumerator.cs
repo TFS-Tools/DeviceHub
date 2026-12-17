@@ -165,41 +165,9 @@ internal static class HidNative
     }
 }
 
-public sealed class HidCollectionInfo
-{
-    public string DevicePath { get; init; } = "";
-    public string InstanceId { get; init; } = "";
-    public string ContainerId { get; init; } = "";
-    public int VendorId { get; init; }
-    public int ProductId { get; init; }
-    public string Product { get; init; } = "";
-    public string Manufacturer { get; init; } = "";
-    public string Serial { get; init; } = "";
-    public ushort UsagePage { get; init; }
-    public ushort Usage { get; init; }
-    public int InputLength { get; init; }
-    public int OutputLength { get; init; }
-    public int FeatureLength { get; init; }
-    public bool Vendor => CollectionPolicy.IsVendorUsage(UsagePage, Usage);
-    public bool ProtectedInput => CollectionPolicy.IsProtectedInput(UsagePage, Usage);
-}
-
-public sealed class PhysicalHidDevice
-{
-    public string GroupId { get; init; } = "";
-    public int VendorId { get; init; }
-    public int ProductId { get; init; }
-    public string Product { get; init; } = "";
-    public string Manufacturer { get; init; } = "";
-    public string Serial { get; init; } = "";
-    public string ContainerId { get; init; } = "";
-    public string BusReportedName { get; init; } = "";
-    public List<HidCollectionInfo> Collections { get; init; } = [];
-}
-
 public static class HidEnumerator
 {
-    public static IReadOnlyList<PhysicalHidDevice> Enumerate(bool includeHidden = false)
+    public static IReadOnlyList<PhysicalHidDevice> Enumerate()
     {
         var collections = new List<HidCollectionInfo>();
         HidNative.HidD_GetHidGuid(out var guid);
@@ -247,12 +215,6 @@ public static class HidEnumerator
                     Collections = group.ToList(),
                 };
             })
-            .Where(device => includeHidden || !DeviceNaming.IsVendorVirtualHid(
-                device.VendorId,
-                device.ProductId,
-                device.Product,
-                device.BusReportedName,
-                device.Collections.Select(item => item.InstanceId).FirstOrDefault()))
             .ToList();
     }
 

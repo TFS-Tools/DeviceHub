@@ -6,10 +6,15 @@
     <Nullable>enable</Nullable>
     <AssemblyName>DeviceHub.Modules.EvgaClc</AssemblyName>
     <RootNamespace>DeviceHub.Modules.EvgaClc</RootNamespace>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\DeviceHub.ModuleSdk\DeviceHub.ModuleSdk.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\*" LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

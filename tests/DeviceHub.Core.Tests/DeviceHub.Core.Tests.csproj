@@ -9,6 +9,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Using Include="DeviceHub.ModuleSdk" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="coverlet.collector" Version="6.0.4" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
@@ -17,6 +21,11 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\src\DeviceHub.SystemHost\FanGuard.cs" Link="FanGuard.cs" />
+    <Compile Include="..\..\src\DeviceHub.CodeShell\PackageTrust.cs" Link="PackageTrust.cs" />
   </ItemGroup>
 
   <ItemGroup>

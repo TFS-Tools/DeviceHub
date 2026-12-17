@@ -3,13 +3,13 @@ using System.Text;
 using System.Text.Json;
 using DeviceHub.ModuleSdk;
 
-namespace DeviceHub.Core;
+namespace DeviceHub.Modules.AsusTufGpu;
 
 public sealed class NvapiSession : IProtocolSession
 {
     public static readonly IReadOnlySet<string> AllowedCalls = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        "enum", "name.get", "vbios.get", "driver.get", "thermal.get", "tach.get", "cooler.get", "cooler.set", "clocks.get", "power.get",
+        "enum", "name.get", "vbios.get", "driver.get", "thermal.get", "tach.get", "cooler.get", "cooler.set", "clocks.get", "power.get", "light.get", "light.set",
     };
 
     private static readonly HashSet<string> Denied = new(StringComparer.OrdinalIgnoreCase)
@@ -20,6 +20,7 @@ public sealed class NvapiSession : IProtocolSession
     private readonly string _nameHint;
     private readonly int _indexHint;
     private IntPtr _gpu;
+    private LightChip? _light;
 
     public NvapiSession(string? nameHint = null, int indexHint = 0)
     {
@@ -63,7 +64,7 @@ public sealed class NvapiSession : IProtocolSession
 
         IsOpen = true;
         OpenError = null;
-        Serilog.Log.Information("Opened NVAPI GPU {Name}", name);
+        Hub.Trial("Opened NVAPI GPU {Name}", name);
         return true;
     }
 
@@ -92,13 +93,14 @@ public sealed class NvapiSession : IProtocolSession
                 "cooler.set" => Nvapi.SetCoolers(_gpu, args, _indexHint, _nameHint),
                 "clocks.get" => Nvapi.ClocksJson(_gpu),
                 "power.get" => Nvapi.PowerJson(_gpu),
+                "light.get" or "light.set" => LightCalls.Answer(_light ??= Nvapi.Light(_gpu), request.HostCall, request.Buffer),
                 _ => throw new InvalidOperationException("NVAPI call is not allowed."),
             };
             return (true, Encoding.UTF8.GetBytes(result), 0, null);
         }
         catch (Exception ex)
         {
-            Serilog.Log.Warning(ex, "NVAPI {Call} failed", request.HostCall);
+            Hub.Warning(ex, "NVAPI {Call} failed", request.HostCall);
             return (false, [], 0, ex.Message);
         }
     }
@@ -107,6 +109,7 @@ public sealed class NvapiSession : IProtocolSession
     {
         IsOpen = false;
         _gpu = IntPtr.Zero;
+        _light = null;
     }
 }
 
@@ -136,6 +139,9 @@ internal static class Nvapi
     private static NvFanStatus? _fanStatus;
     private static NvShortName? _vbios;
     private static NvDriver? _driver;
+    private static NvPciIds? _pciIds;
+    private static NvI2c? _i2cRead;
+    private static NvI2c? _i2cWrite;
 
     public static bool TryInitialize(out string error)
     {
@@ -178,6 +184,10 @@ internal static class Nvapi
                 _fanStatus = Query<NvFanStatus>(query, 0x35AED5E8);
                 _vbios = Query<NvShortName>(query, 0xA561FD7D);
                 _driver = Query<NvDriver>(query, 0x2926AAAD);
+                _pciIds = Query<NvPciIds>(query, 0x2DDFB66E);
+                // Not documented by NVIDIA. Its public pair answers "not supported" here.
+                _i2cRead = Query<NvI2c>(query, 0x4D7B0709);
+                _i2cWrite = Query<NvI2c>(query, 0x283AC65A);
                 if (_initialize is null)
                 {
                     _error = "NVAPI initialize is missing.";
@@ -282,7 +292,7 @@ internal static class Nvapi
         var status = _thermals == null ? -1 : _thermals(gpu, 0, ref settings);
         if (status != 0)
         {
-            Serilog.Log.Information("NVAPI thermal.get status {Status}", status);
+            Hub.Information("NVAPI thermal.get status {Status}", status);
             return JsonSerializer.Serialize(new { sensors = Array.Empty<object>() });
         }
 
@@ -294,16 +304,17 @@ internal static class Nvapi
 
     public static string TachJson(IntPtr gpu)
     {
-        uint rpm = 0;
-        if (_tach != null && _tach(gpu, out rpm) == 0)
-            return JsonSerializer.Serialize(new { rpm });
-        if (TryFanStatus(gpu, out var fans))
+        if (TryFanStatus(gpu, out var status))
         {
-            rpm = fans.Coolers.Take(Math.Min((int)fans.Count, fans.Coolers.Length)).Select(item => item.Rpm).FirstOrDefault(item => item > 0);
-            return JsonSerializer.Serialize(new { rpm, count = fans.Count });
+            var fans = status.Coolers.Take((int)Math.Min(status.Count, (uint)status.Coolers.Length))
+                .Select(item => new { rpm = item.Rpm, level = item.CurrentLevel }).ToArray();
+            return JsonSerializer.Serialize(new { fans[0].rpm, count = status.Count, fans });
         }
 
-        Serilog.Log.Debug("NVAPI tach.get was not available");
+        if (_tach != null && _tach(gpu, out var rpm) == 0)
+            return JsonSerializer.Serialize(new { rpm });
+
+        Hub.Debug("NVAPI tach.get was not available");
         return JsonSerializer.Serialize(new { rpm = 0 });
     }
 
@@ -351,15 +362,20 @@ internal static class Nvapi
         }
 
         var duty = levels.Count == 0 ? FanMin : levels[0];
+        return FanHelper.Guarded(auto, indexHint, nameHint, () => WriteFans(gpu, auto, duty, levels.Count, indexHint, nameHint));
+    }
+
+    private static string WriteFans(IntPtr gpu, bool auto, int duty, int levelCount, int indexHint, string? nameHint)
+    {
         string? hostError = null;
         if (TrySetClientFans(gpu, auto, duty, out var clientStatus))
             return JsonSerializer.Serialize(new { auto, levels = new[] { duty, duty }, applied = true, api = "client" });
-        if (clientStatus == -137 && GpuFanHost.TryApply(auto, duty, indexHint, nameHint, out hostError))
+        if (clientStatus == -137 && FanHelper.TryApply(auto, duty, indexHint, nameHint, out hostError))
             return JsonSerializer.Serialize(new { auto, levels = new[] { duty, duty }, applied = true, api = "host" });
 
         var payload = new CoolerLevels { Coolers = new CoolerLevel[3] };
         payload.Version = VersionOf<CoolerLevels>(1);
-        var count = Math.Max(1, Math.Min(Math.Max(levels.Count, 1), payload.Coolers.Length));
+        var count = Math.Max(1, Math.Min(Math.Max(levelCount, 1), payload.Coolers.Length));
         for (var i = 0; i < count; i++)
         {
             payload.Coolers[i].CurrentLevel = auto ? 0u : (uint)duty;
@@ -398,7 +414,7 @@ internal static class Nvapi
 
         status = _setFanControl(gpu, ref control);
         if (status != 0)
-            Serilog.Log.Information("NVAPI ClientFanCoolersSetControl status {Status}", status);
+            Hub.Trial("NVAPI ClientFanCoolersSetControl status {Status}", status);
         return status == 0;
     }
 
@@ -449,7 +465,7 @@ internal static class Nvapi
         var status = _clocks == null ? -1 : _clocks(gpu, ref clocks);
         if (status != 0)
         {
-            Serilog.Log.Information("NVAPI clocks.get status {Status}", status);
+            Hub.Information("NVAPI clocks.get status {Status}", status);
             return JsonSerializer.Serialize(new { graphicsKhz = 0, memoryKhz = 0 });
         }
 
@@ -467,11 +483,57 @@ internal static class Nvapi
         var status = _dynamic == null ? -1 : _dynamic(gpu, ref info);
         if (status != 0)
         {
-            Serilog.Log.Information("NVAPI power.get status {Status}", status);
+            Hub.Information("NVAPI power.get status {Status}", status);
             return JsonSerializer.Serialize(new { utilization = 0 });
         }
 
         return JsonSerializer.Serialize(new { utilization = info.Utilization[0].Percentage });
+    }
+
+    // Only for the card this was tried on: NVIDIA RTX 5080, ASUS board 89D7.
+    public static LightChip? Light(IntPtr gpu) =>
+        _i2cRead is not null && _i2cWrite is not null && _pciIds is not null
+        && _pciIds(gpu, out var device, out var board, out _, out _) == 0
+        && device == 0x2C0210DE && board == 0x89D71043
+            ? new LightChip(new LightBus(gpu))
+            : null;
+
+    private sealed class LightBus(IntPtr gpu) : ILightBus
+    {
+        private const byte Address = 0x67;
+        private const byte Port = 1;
+
+        public bool Read(byte command, byte[] data) => Transfer(_i2cRead!, command, data);
+
+        public bool Write(byte command, byte[] data) => Transfer(_i2cWrite!, command, data);
+
+        private bool Transfer(NvI2c call, byte command, byte[] data)
+        {
+            var register = GCHandle.Alloc(new[] { command }, GCHandleType.Pinned);
+            var bytes = GCHandle.Alloc(data, GCHandleType.Pinned);
+            try
+            {
+                var info = new I2cInfo
+                {
+                    Version = VersionOf<I2cInfo>(3),
+                    Address = Address << 1,
+                    Register = register.AddrOfPinnedObject(),
+                    RegisterSize = 1,
+                    Data = bytes.AddrOfPinnedObject(),
+                    Size = (uint)data.Length,
+                    Speed = 0xFFFF,
+                    Port = Port,
+                    PortIsSet = 1,
+                };
+                uint unknown = 0;
+                return call(gpu, ref info, ref unknown) == 0;
+            }
+            finally
+            {
+                bytes.Free();
+                register.Free();
+            }
+        }
     }
 
     private static uint VersionOf<T>(uint revision) => (uint)Marshal.SizeOf<T>() | (revision << 16);
@@ -504,6 +566,26 @@ internal static class Nvapi
     private delegate int NvDynamic(IntPtr gpu, ref DynamicPstates info);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NvFanStatus(IntPtr gpu, ref FanCoolersStatus status);
+
+    private delegate int NvPciIds(IntPtr gpu, out uint device, out uint board, out uint revision, out uint extended);
+    private delegate int NvI2c(IntPtr gpu, ref I2cInfo info, ref uint unknown);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct I2cInfo
+    {
+        public uint Version;
+        public uint DisplayMask;
+        public byte IsDisplayPort;
+        public byte Address;
+        public IntPtr Register;
+        public uint RegisterSize;
+        public IntPtr Data;
+        public uint Size;
+        public uint Speed;
+        public uint SpeedKhz;
+        public byte Port;
+        public uint PortIsSet;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ThermalSensor

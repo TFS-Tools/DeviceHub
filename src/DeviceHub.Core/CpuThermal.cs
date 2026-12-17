@@ -109,8 +109,6 @@ public static class CpuThermal
         return null;
     }
 
-    public static void EnsureFanHost() => HostService.EnsureRunning();
-
     private static void EnsurePawnIo()
     {
         var dest = Path.Combine(AppContext.BaseDirectory, "PawnIOLib.dll");

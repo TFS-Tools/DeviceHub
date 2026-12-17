@@ -7,63 +7,6 @@ namespace DeviceHub.Core;
 public static class TransportEnumerator
 {
     private static readonly Guid UsbDeviceInterface = new("A5DCBF10-6530-11D2-901F-00C04FB951ED");
-    private static bool _logged;
-
-    public static IReadOnlyList<PhysicalHidDevice> Enumerate()
-    {
-        var devices = new List<PhysicalHidDevice>();
-        try
-        {
-            devices.AddRange(UsbDevices());
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Warning(ex, "USB transport devices could not be listed.");
-        }
-
-        devices.Add(SystemBoard());
-
-        try
-        {
-            devices.AddRange(MonitorInventory.Enumerate());
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Warning(ex, "Displays could not be listed.");
-        }
-
-        try
-        {
-            devices.AddRange(NvapiGpus());
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Warning(ex, "NVAPI GPUs could not be listed.");
-        }
-
-        try
-        {
-            devices.AddRange(PciGpus().Where(gpu => !GpuIdentity.AlreadyListed(devices, gpu)));
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Warning(ex, "PCI GPUs could not be listed.");
-        }
-
-        if (!_logged)
-        {
-            _logged = true;
-            Serilog.Log.Information("Transport enumerator found {Count} devices: {Names}",
-                devices.Count,
-                string.Join("; ", devices.Select(item => item.VendorId.ToString("X4") + ":" + item.ProductId.ToString("X4") + " " + item.Product)));
-        }
-
-        return devices;
-    }
-
-    public static string? UsbPath(int vendorId, int productId) =>
-        UsbDevices().FirstOrDefault(item => item.VendorId == vendorId && item.ProductId == productId)
-            ?.Collections.FirstOrDefault()?.DevicePath;
 
     public static IReadOnlyList<PhysicalHidDevice> UsbDevices()
     {
@@ -73,25 +16,7 @@ public static class TransportEnumerator
         return seen.Values.ToList();
     }
 
-    public static PhysicalHidDevice SystemBoard() =>
-        Synthetic("system-board", 0xD8B0, 0x0001, "This PC", "System", "system-board", "system-board");
-
-    public static IReadOnlyList<PhysicalHidDevice> NvapiGpus()
-    {
-        var result = new List<PhysicalHidDevice>();
-        foreach (var gpu in Nvapi.ListGpus())
-        {
-            var id = "nvapi-" + gpu.Index + "-" + Slug(gpu.Name);
-            result.Add(Synthetic(id, 0x10DE, 0, gpu.Name, "NVIDIA", id, gpu.Name));
-        }
-
-        return result;
-    }
-
-    public static IReadOnlyList<PhysicalHidDevice> PciGpus() =>
-        PnpDevices("PCI", "nvapi")
-            .Where(item => item.VendorId == 0x10DE && !GpuIdentity.IsNvidiaAudio(item.Product))
-            .ToList();
+    public static IReadOnlyList<PhysicalHidDevice> PciDevices(string prefix) => PnpDevices("PCI", prefix).ToList();
 
     private static IEnumerable<PhysicalHidDevice> UsbInterfaceDevices()
     {
@@ -144,8 +69,8 @@ public static class TransportEnumerator
                 var name = ReadRegistry(list, ref info, HidNative.SpdrpFriendlyName)
                     ?? ReadRegistry(list, ref info, HidNative.SpdrpDeviceDesc)
                     ?? enumerator + " " + vendorId.ToString("X4") + ":" + productId.ToString("X4");
-                yield return Synthetic(
-                    prefix + "-" + vendorId.ToString("X4") + "-" + productId.ToString("X4") + "-" + Slug(instanceId),
+                yield return PhysicalHidDevice.Plain(
+                    prefix + "-" + vendorId.ToString("X4") + "-" + productId.ToString("X4") + "-" + PhysicalHidDevice.Slug(instanceId),
                     vendorId,
                     productId,
                     name,
@@ -183,7 +108,7 @@ public static class TransportEnumerator
                 ?? ReadRegistry(list, ref devInfo, HidNative.SpdrpDeviceDesc)
                 ?? "USB " + vendorId.ToString("X4") + ":" + productId.ToString("X4");
             var serial = ReportedDeviceId.SerialFromInstance(instanceId);
-            return Synthetic(
+            return PhysicalHidDevice.Plain(
                 ReportedDeviceId.UsbKey(vendorId, productId, serial),
                 vendorId,
                 productId,
@@ -217,37 +142,5 @@ public static class TransportEnumerator
             return null;
         var text = Encoding.Unicode.GetString(buffer, 0, required).TrimEnd('\0');
         return string.IsNullOrWhiteSpace(text) ? null : text;
-    }
-
-    private static PhysicalHidDevice Synthetic(string groupId, int vendorId, int productId, string product, string manufacturer, string path, string instanceId) =>
-        new()
-        {
-            GroupId = groupId,
-            VendorId = vendorId,
-            ProductId = productId,
-            Product = product,
-            Manufacturer = manufacturer,
-            Serial = instanceId,
-            BusReportedName = product,
-            Collections =
-            [
-                new HidCollectionInfo
-                {
-                    DevicePath = path,
-                    InstanceId = instanceId,
-                    VendorId = vendorId,
-                    ProductId = productId,
-                    Product = product,
-                    Manufacturer = manufacturer,
-                    UsagePage = 0xFF00,
-                    Usage = 1,
-                },
-            ],
-        };
-
-    private static string Slug(string text)
-    {
-        var chars = text.Where(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_').Take(48).ToArray();
-        return chars.Length == 0 ? "device" : new string(chars);
     }
 }

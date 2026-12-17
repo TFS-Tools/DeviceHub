@@ -131,8 +131,14 @@ public partial class MainWindow : Window
         Refresh();
     }
 
+    private bool _hubStopped;
+
     public void ShutdownHub()
     {
+        if (_hubStopped)
+            return;
+        _hubStopped = true;
+        _allowClose = true;
         if (_keyboardHook != IntPtr.Zero)
         {
             UnhookWindowsHookEx(_keyboardHook);
@@ -146,8 +152,10 @@ public partial class MainWindow : Window
         StopAllRepeats();
         foreach (var icon in _icons)
             icon.Dispose();
-        Observe(_hub.DisposeAsync().AsTask(), "hub shutdown");
+        ReleaseDevices();
     }
+
+    public void ReleaseDevices() => _hub.Shutdown(TimeSpan.FromSeconds(5));
 
     public void BringToFront() => RevealWindow();
 
@@ -286,6 +294,8 @@ public partial class MainWindow : Window
 
     private void Refresh()
     {
+        if (_hubStopped)
+            return;
         if (Mouse.LeftButton == MouseButtonState.Pressed || Mouse.RightButton == MouseButtonState.Pressed)
         {
             _refreshHeld = true;
@@ -298,7 +308,7 @@ public partial class MainWindow : Window
         var holding = _hub.Devices.Any(item =>
             item.ModuleActive
             && item.Session is { IsOpen: true }
-            && conflicts.Any(conflict => conflict.Manufacturer.Equals(item.Record.Manufacturer, StringComparison.OrdinalIgnoreCase)));
+            && conflicts.Any(conflict => conflict.Concerns(item.Record)));
         Banner.Visibility = holding || _hub.Devices.Any(item => item.ModuleActive && item.CollectionBusy) ? Visibility.Visible : Visibility.Collapsed;
         BannerActions.Children.Clear();
         if (holding)
@@ -307,6 +317,9 @@ public partial class MainWindow : Window
             BannerText.Text = names.Count == 1
                 ? names[0] + " is running. DeviceHub still holds the device."
                 : string.Join(" and ", names) + " are running. DeviceHub still holds the devices.";
+            var effects = conflicts.Select(item => item.Effect).Where(text => text.Length > 0).Distinct().ToList();
+            if (effects.Count > 0)
+                BannerText.Text = string.Join(" and ", names) + (names.Count == 1 ? " is" : " are") + " running. " + string.Join(" ", effects);
             foreach (var maker in conflicts.Select(item => item.Manufacturer).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 var close = new System.Windows.Controls.Button { Content = "Close " + maker, MinWidth = 88 };
@@ -349,8 +362,6 @@ public partial class MainWindow : Window
         }
 
         UpdateLiveDevice();
-        if (!IsActive)
-            return;
         if (_page != "Devices")
             return;
         var signature = DeviceSignature();
@@ -370,17 +381,13 @@ public partial class MainWindow : Window
             + ":" + item.Present + ":" + (_hub.IsSelectorHidden(item.Record.InstanceId) ? "1" : "0")
             + ":" + (item.Snapshot.Values.TryGetValue("dpi", out var dpi) ? dpi : "")
             + ":" + (_hub.ActiveProfile(item)?.Settings.TryGetValue("dpiIndex", out var index) == true ? index.ToString() : "")
-            + ":" + item.Record.ActiveProfileId));
+            + ":" + item.Record.ActiveProfileId
+            + ":" + item.Module.Catalog.Pages.Count(page => PageIsReady(item, page))));
 
-    private void WatchSlider(Slider slider)
-    {
-        slider.AddHandler(System.Windows.Controls.Primitives.Thumb.DragStartedEvent, new System.Windows.Controls.Primitives.DragStartedEventHandler((_, _) => _sliderDrag++));
-        slider.AddHandler(System.Windows.Controls.Primitives.Thumb.DragCompletedEvent, new System.Windows.Controls.Primitives.DragCompletedEventHandler((_, _) =>
-        {
-            if (_sliderDrag > 0)
-                _sliderDrag--;
-        }));
-    }
+    // The page is not rebuilt while a slider is held, and the value goes out once,
+    // on release.
+    private void WatchSlider(Slider slider, Action commit) =>
+        SliderRelease.Attach(slider, held => _sliderDrag = Math.Max(0, _sliderDrag + (held ? 1 : -1)), commit);
 
     private void Render()
     {
@@ -458,7 +465,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_liveDirty && IsActive)
+        if (_liveDirty && IsVisible && WindowState != WindowState.Minimized)
         {
             _liveDirty = false;
             UpdateLiveDevice();
@@ -999,7 +1006,7 @@ public partial class MainWindow : Window
 
     private UIElement ClaimDevicesCard()
     {
-        var card = ClaimSurface("Claim devices", "Keep the devices you use. Ignore extra receivers, cable leftovers, and iCUE cards.");
+        var card = ClaimSurface("Claim devices", "Keep the devices you use. Ignore extra receivers and cable leftovers.");
         foreach (var device in _hub.Devices)
         {
             var instanceId = device.Record.InstanceId;
@@ -1186,7 +1193,7 @@ public partial class MainWindow : Window
         }
         else if (device.VendorHeld || device.CollectionBusy)
         {
-            var vendor = _hub.Conflicts.FirstOrDefault(item => item.Manufacturer.Equals(device.Record.Manufacturer, StringComparison.OrdinalIgnoreCase));
+            var vendor = _hub.Conflicts.FirstOrDefault(item => item.Concerns(device.Record));
             card.Children.Add(new TextBlock
             {
                 Text = vendor is not null
@@ -1212,7 +1219,7 @@ public partial class MainWindow : Window
             tabs.Items.Add(new TabItem { Header = "Profiles", Content = ProfilePane(device) });
         if (HasInteractiveDevicePage(device))
             tabs.Items.Add(new TabItem { Header = "Device", Content = DevicePage(device) });
-        foreach (var page in OrderedPages(device.Module.Catalog.Pages))
+        foreach (var page in OrderedPages(device.Module.Catalog.Pages).Where(page => PageIsReady(device, page)))
         {
             var body = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
             if (page.Id is "details" or "overview")
@@ -1704,7 +1711,7 @@ public partial class MainWindow : Window
             page.Children.Add(picker);
         }
 
-        if (views.All(item => !item.Photo) && DeviceArt.ProductPhoto(device) is { } photo)
+        if (views.All(item => !item.Photo) && DeviceArt.Picture(device) is { } photo)
         {
             page.Children.Add(new Image
             {
@@ -1725,7 +1732,7 @@ public partial class MainWindow : Window
     {
         ImageSource? source = null;
         if (view.Photo)
-            source = DeviceArt.Source(device.Module.ModuleId, view.Id);
+            source = DeviceArt.Picture(device, view.Id);
 
         var stageW = Math.Max(1, view.Width);
         var stageH = Math.Max(1, view.Height);
@@ -1876,7 +1883,7 @@ public partial class MainWindow : Window
             && mouseAction.GetString() is "left-click" or "right-click" or "middle-click" or "mouse-back" or "mouse-forward"
                 or "scroll-up" or "scroll-down" or "scroll-left" or "scroll-right")
             return BindingSummary(device, profile, controlId);
-        var native = ModuleSurfaces.For(device.Module)?.ControlLabel(controlId);
+        var native = ModuleParts.Surface(device.Module)?.ControlLabel(controlId);
         if (!string.IsNullOrWhiteSpace(native))
             return native;
         return string.IsNullOrWhiteSpace(fallback) ? null : fallback;
@@ -2474,7 +2481,7 @@ public partial class MainWindow : Window
 
     private UIElement OnboardView(LiveDevice device, LayoutView view, int slot, IReadOnlyDictionary<string, string> decoded)
     {
-        ImageSource? source = view.Photo ? DeviceArt.Source(device.Module.ModuleId, view.Id) : null;
+        ImageSource? source = view.Photo ? DeviceArt.Picture(device, view.Id) : null;
         var stageW = Math.Max(1, view.Width);
         var stageH = Math.Max(1, view.Height);
         var stage = new Grid { Width = stageW, Height = stageH };
@@ -2591,7 +2598,7 @@ public partial class MainWindow : Window
             }
         }
 
-        ModuleSurfaces.For(device.Module)?.ApplyProfileContext(map, text, flags);
+        ModuleParts.Surface(device.Module)?.ApplyProfileContext(map, text, flags);
         return map;
     }
 
@@ -2778,7 +2785,7 @@ public partial class MainWindow : Window
             var stored = field.WaitForRead && !device.Snapshot.Values.ContainsKey(field.Key)
                 ? null
                 : MonitorFieldText(device, profile, field.Key)
-                ?? (profile?.Settings.TryGetValue(field.Key, out var element) == true ? HubJson.ReadString(element) : null);
+                ?? (profile?.Settings.TryGetValue(field.Key, out var element) == true ? HubJson.ReadString(element) : DefaultText(device, field));
             if (field.Key == "storage")
                 stored = stored switch { "host" => "software", "onboard" => "on Device", _ => stored };
             var ready = false;
@@ -2796,6 +2803,7 @@ public partial class MainWindow : Window
                     return;
                 }
                 shown = choice;
+                var blockedBefore = BlockedSettings(device);
                 _hub.UpdateSetting(device.Record.InstanceId, field.Key, JsonSerializer.SerializeToElement(choice));
                 if (field.Key == "spatial")
                     ShowApply(await ApplySpatial(device, choice));
@@ -2810,7 +2818,11 @@ public partial class MainWindow : Window
                 else if (field.Key is "lights" or "sidetone" or "dpi" or "reportRateMs" or "gameVisual")
                     ShowApply(await _hub.ApplyActiveAsync(device));
                 else
+                {
                     ShowApply(ApplyResult.Saved(device.Record.Nickname));
+                    if (BlockedSettings(device) != blockedBefore)
+                        Render();
+                }
             };
             combo.SelectedItem = stored is not null && field.Choices.Contains(stored) ? stored : field.Choices.FirstOrDefault();
             if (field.WaitForRead && !device.Snapshot.Values.ContainsKey(field.Key))
@@ -2836,7 +2848,7 @@ public partial class MainWindow : Window
                     panel.Children.Add(PeerSetting(peer, field));
             }
         }
-        var blocked = ModuleSurfaces.For(device.Module)?.SettingBlockedBy(field.Key, PictureContext(device)) ?? [];
+        var blocked = ModuleParts.Surface(device.Module)?.SettingBlockedBy(field.Key, PictureContext(device)) ?? [];
         if (blocked.Count > 0)
             return BlockedSetting(panel, blocked);
         if (field.Key == "gpuZeroDb")
@@ -2850,6 +2862,15 @@ public partial class MainWindow : Window
         }
 
         return panel;
+    }
+
+    private string BlockedSettings(LiveDevice device)
+    {
+        if (ModuleParts.Surface(device.Module) is not { } surface)
+            return "";
+        var values = PictureContext(device);
+        return string.Join(",", device.Module.Catalog.Pages.SelectMany(page => page.Fields)
+            .Select(field => field.Key).Where(key => surface.SettingBlockedBy(key, values).Count > 0));
     }
 
     // A setting the current mode locks: shown greyed out, with the locking
@@ -3282,15 +3303,14 @@ public partial class MainWindow : Window
             sliders[i] = slider;
             var readout = new TextBlock { Text = bands[i] + " dB", Width = 48, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
             slider.ValueChanged += (_, _) => readout.Text = ((int)Math.Round(slider.Value)) + " dB";
-            WatchSlider(slider);
-            slider.LostMouseCapture += (_, _) =>
+            WatchSlider(slider, () =>
             {
                 bands[index] = (int)Math.Round(slider.Value);
                 UseApoFilter(device);
                 _hub.UpdateSetting(device.Record.InstanceId, "eqPreset", JsonSerializer.SerializeToElement("Custom"));
                 _hub.UpdateSetting(device.Record.InstanceId, "eqBands", JsonSerializer.SerializeToElement(bands));
                 ApplyHeadsetEq(device);
-            };
+            });
             row.Children.Add(slider);
             row.Children.Add(readout);
             panel.Children.Add(row);
@@ -3481,14 +3501,7 @@ public partial class MainWindow : Window
     {
         var profile = _hub.ActiveProfile(device);
         var saved = profile?.Settings.TryGetValue("playbackEndpoint", out var element) == true ? element.GetString() : device.PlaybackEndpointId;
-        return AudioRouting.Resolve(
-            AudioEndpoints.List().Where(item => item.Flow == "playback"),
-            saved,
-            device.Record.Nickname,
-            device.Record.Product,
-            device.Hardware.Product,
-            device.Hardware.BusReportedName,
-            DeviceNaming.KnownModel(device.Hardware.VendorId, device.Hardware.ProductId))?.Id;
+        return AudioRouting.Find(device, AudioEndpoints.List().Where(item => item.Flow == "playback"), saved)?.Id;
     }
 
     private void ApplyCapture(LiveDevice device)
@@ -3572,10 +3585,7 @@ public partial class MainWindow : Window
             var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "DeviceHub module|*.dhub" };
             if (dialog.ShowDialog(this) != true || _hub is null)
                 return;
-            var keys = new List<string>(_hub.Settings.Security.TrustedPublicKeys);
-            if (FirstPartyKey.PublicKey.Length == 32)
-                keys.Add(Convert.ToBase64String(FirstPartyKey.PublicKey));
-            var loaded = await _hub.InstallAsync(dialog.FileName, keys);
+            var loaded = await _hub.InstallAsync(dialog.FileName, _hub.Settings.Security.Keys());
             System.Windows.MessageBox.Show(this, loaded is null ? "The package was rejected. See the log." : "Installed " + loaded.DisplayName, "DeviceHub");
             Render();
         }));
@@ -3851,7 +3861,7 @@ public partial class MainWindow : Window
     {
         var panel = Stack("Diagnostics");
         panel.Children.Add(new TextBlock { Text = "Module host: " + (_hub.HostError ?? "connected") });
-        foreach (var conflict in _hub.Conflicts)
+        foreach (var conflict in _hub.Conflicts.DistinctBy(item => item.Pid))
             panel.Children.Add(new TextBlock { Text = $"{conflict.Product} {conflict.ImageName} pid {conflict.Pid}" });
         foreach (var device in _hub.Devices)
         {
@@ -3894,7 +3904,7 @@ public partial class MainWindow : Window
         PaintModeButton(button, device);
         button.Click += async (_, _) =>
         {
-            var onboard = IsOnboardMode(device);
+            var onboard = IsOnboardMode(device) ?? (_hub.ActiveProfile(device)?.Settings.TryGetValue("storage", out var kept) == true && WantsOnboard(kept.ToString()));
             _hub.UpdateSetting(device.Record.InstanceId, "storage", JsonSerializer.SerializeToElement(onboard ? "software" : "on Device"));
             ShowApply(await _hub.ApplyActiveAsync(device, onboard ? "mode-host" : "mode-onboard"));
             PaintModeButton(button, device);
@@ -3902,30 +3912,36 @@ public partial class MainWindow : Window
         return button;
     }
 
-    private static bool IsOnboardMode(LiveDevice device)
+    // Null until the mouse itself has reported its mode on this connection.
+    private static bool? IsOnboardMode(LiveDevice device) =>
+        device.Snapshot.Values.TryGetValue("onboardMode", out var live) && !string.IsNullOrWhiteSpace(live)
+            ? live.Equals("onboard", StringComparison.OrdinalIgnoreCase)
+            : null;
+
+    private static string ModeLabel(LiveDevice device) => IsOnboardMode(device) switch
     {
-        if (device.Snapshot.Values.TryGetValue("onboardMode", out var live) && !string.IsNullOrWhiteSpace(live))
-            return live.Equals("onboard", StringComparison.OrdinalIgnoreCase);
-        return false;
-    }
+        true => "OB",
+        false => "SW",
+        null => "–",
+    };
 
-    private static string ModeLabel(LiveDevice device) => IsOnboardMode(device) ? "OB" : "SW";
-
-    private static string ModeTip(LiveDevice device) =>
-        IsOnboardMode(device)
-            ? "Onboard mode. Click for software mode so DeviceHub can set report rate."
-            : "Software mode. Click for onboard mode to use the profile stored on the mouse.";
+    private static string ModeTip(LiveDevice device) => IsOnboardMode(device) switch
+    {
+        true => "Onboard mode. Click for software mode so DeviceHub can set report rate.",
+        false => "Software mode. Click for onboard mode to use the profile stored on the mouse.",
+        null => "The mouse has not reported its mode yet.",
+    };
 
     private void PaintModeButton(System.Windows.Controls.Button button, LiveDevice device)
     {
-        var onboard = IsOnboardMode(device);
+        var software = IsOnboardMode(device) == false;
         if (_modeGlyph is not null)
         {
-            _modeGlyph.Text = onboard ? "OB" : "SW";
-            _modeGlyph.Foreground = onboard ? ThemeBrush("Muted") : Brushes.White;
+            _modeGlyph.Text = ModeLabel(device);
+            _modeGlyph.Foreground = software ? Brushes.White : ThemeBrush("Muted");
         }
 
-        button.Background = onboard ? ThemeBrush("Control") : ThemeBrush("ControlOn");
+        button.Background = software ? ThemeBrush("ControlOn") : ThemeBrush("Control");
         button.ToolTip = ModeTip(device);
         System.Windows.Automation.AutomationProperties.SetName(button, ModeTip(device));
     }
@@ -4195,14 +4211,14 @@ public partial class MainWindow : Window
         {
             var flow = new WrapPanel { Orientation = Orientation.Horizontal };
             foreach (var device in devices)
-                AddPreview(flow, SelectorName(device), device.Module.ModuleId, device.Record.InstanceId);
+                AddPreview(flow, SelectorName(device), device);
             content = flow;
         }
         else
         {
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             foreach (var device in devices)
-                AddPreview(row, SelectorName(device), device.Module.ModuleId, device.Record.InstanceId);
+                AddPreview(row, SelectorName(device), device);
             content = row;
         }
 
@@ -4258,14 +4274,14 @@ public partial class MainWindow : Window
         return host;
     }
 
-    private void AddPreview(Panel row, string name, string moduleId, string instanceId)
+    private void AddPreview(Panel row, string name, LiveDevice device)
     {
-        var live = _hub.Find(instanceId);
-        var enabled = live?.ModuleActive != false;
-        var connected = live?.Snapshot.Connected != false;
+        var instanceId = device.Record.InstanceId;
+        var enabled = device.ModuleActive;
+        var connected = device.Snapshot.Connected;
         var dimmed = !enabled || !connected;
         var body = new StackPanel { Opacity = dimmed ? 0.45 : 1 };
-        body.Children.Add(DeviceArt.Preview(moduleId, dimmed ? Color.FromRgb(70, 74, 82) : GlowFor(instanceId), 220, 108, !dimmed, live is null ? null : DeviceArt.ProductPhoto(live)));
+        body.Children.Add(DeviceArt.Preview(device, dimmed ? Color.FromRgb(70, 74, 82) : GlowFor(instanceId), 220, 108, !dimmed));
         body.Children.Add(new TextBlock
         {
             Text = name,
@@ -4276,7 +4292,7 @@ public partial class MainWindow : Window
             Margin = new Thickness(0, 8, 0, 0),
             Foreground = dimmed ? ThemeBrush("Muted") : ThemeBrush("Ink"),
         });
-        var kind = SelectorKind(live);
+        var kind = SelectorKind(device);
         if (!string.IsNullOrWhiteSpace(kind))
         {
             body.Children.Add(new TextBlock
@@ -4375,7 +4391,7 @@ public partial class MainWindow : Window
             parts.Add("Hidden");
         if (device.Module.IsCable(device.Record.ProductId))
             parts.Add("Cable");
-        else if (DeviceNaming.IsVendorVirtualHid(device.Record.VendorId, device.Record.ProductId, device.Record.Product, device.Record.Nickname, device.Record.InstanceId))
+        else if (device.Module.IsVirtual(device.Record))
             parts.Add("System");
         else if (!device.Present)
             parts.Add("Offline");
@@ -4385,7 +4401,7 @@ public partial class MainWindow : Window
     }
 
     private static string OfficialName(LiveDevice device) =>
-        DeviceNaming.Official(device.Module.DisplayName, device.Record.Manufacturer, device.Hardware.Product, device.Hardware.BusReportedName, device.Hardware.VendorId, device.Hardware.ProductId);
+        DeviceNaming.Official(device.Module, device.Record.Manufacturer, device.Hardware.Product, device.Hardware.BusReportedName, device.Hardware.VendorId, device.Hardware.ProductId);
 
     private string CardTitle(LiveDevice device)
     {
@@ -4394,9 +4410,9 @@ public partial class MainWindow : Window
             title = MonitorLabel(device);
         else if (!string.IsNullOrWhiteSpace(device.Record.Nickname)
             && !device.Record.Nickname.Equals(device.Module.DisplayName, StringComparison.OrdinalIgnoreCase)
-            && !DeviceNaming.IsGeneric(device.Record.Nickname))
+            && !device.Module.IsStandIn(device.Record.Nickname))
             title = device.Record.Nickname;
-        else if (device.Snapshot.Values.TryGetValue("gpuName", out var gpuName) && !string.IsNullOrWhiteSpace(gpuName))
+        else if (device.Module.IsGpu() && device.Snapshot.Values.TryGetValue("gpuName", out var gpuName) && !string.IsNullOrWhiteSpace(gpuName))
             title = gpuName;
         else
             title = device.Module.OfficialName(device.Record.VendorId, device.Record.ProductId)
@@ -4418,7 +4434,7 @@ public partial class MainWindow : Window
     private string BaseSelectorName(LiveDevice device) =>
         device.Module.IsMonitor()
             ? MonitorLabel(device)
-            : string.IsNullOrWhiteSpace(device.Record.Nickname) || DeviceNaming.IsGeneric(device.Record.Nickname)
+            : string.IsNullOrWhiteSpace(device.Record.Nickname) || device.Module.IsStandIn(device.Record.Nickname)
                 ? OfficialName(device)
                 : device.Record.Nickname;
 
@@ -4787,8 +4803,8 @@ public partial class MainWindow : Window
     }
 
     private static bool QuietLiveKey(string key) => key is
-        "phase" or "hidQuiet" or "dumpDiag" or "dumpComplete" or "spyMap" or "spyMapOk"
-        or "wheelMode" or "wheelNative" or "wheelIndex" or "wheelFeature" or "featureCount"
+        "phase" or "settled" or "linkFeature" or "dumpDiag" or "dumpComplete" or "spyMap" or "spyMapOk"
+        or "wheelMode" or "wheelNative" or "wheelIndex" or "wheelFeature"
         or "writesAllowed" or "profileFormat" or "sectorCount" or "sectorSize" or "buttonCount";
 
     private FeaturePage? _factsPage;
@@ -5542,6 +5558,13 @@ public partial class MainWindow : Window
         return fallback;
     }
 
+    // Profiles from before a setting existed do not have it. The module then uses its default.
+    private static string? DefaultText(LiveDevice device, SettingField field) =>
+        !field.WaitForRead && device.Module.Caps().DefaultSettings.TryGetValue(field.Key, out var usual) ? usual : null;
+
+    private static bool PageIsReady(LiveDevice device, FeaturePage page) =>
+        page.NeedsValue.Length == 0 || (device.Snapshot.Values.TryGetValue(page.NeedsValue, out var ready) && ready == "true");
+
     private static IEnumerable<FeaturePage> OrderedPages(IReadOnlyList<FeaturePage> pages)
     {
         string[] leading = ["macros", "onboard"];
@@ -5575,7 +5598,7 @@ public partial class MainWindow : Window
 
         var profile = _hub.ActiveProfile(device);
         var current = profile?.Settings.TryGetValue("reportRateMs", out var stored) == true && HubJson.TryInt32(stored, out var number)
-            ? ManufacturerImport.NormalizeReportRateMs(number)
+            ? ReportRate.NormalizeMs(number)
             : listed[0];
         if (!listed.Contains(current))
             current = listed[0];
@@ -5688,6 +5711,7 @@ public partial class MainWindow : Window
         }
 
         var picks = new List<string> { device.Record.InstanceId };
+        picks.AddRange(others.Select(item => item.Record.InstanceId));
         var window = new Window
         {
             Title = "Link devices",
@@ -6110,7 +6134,7 @@ public partial class MainWindow : Window
         var left = action == "scroll-left";
         var right = action == "scroll-right";
         var down = action == "scroll-down";
-        Serilog.Log.Debug("G604 host scroll {Action}", action);
+        Serilog.Log.Debug("Host scroll {Action}", action);
         MacroEngine.SendWheel(down || left ? -1 : 1, left || right);
     }
 
@@ -8107,6 +8131,8 @@ public partial class MainWindow : Window
             current = Math.Clamp(liveNumber, min, max);
         else if (profile?.Settings.TryGetValue(field.Key, out var element) == true && HubJson.TryInt32(element, out var number))
             current = Math.Clamp(number, min, max);
+        else if (int.TryParse(DefaultText(device, field), out var usual))
+            current = Math.Clamp(usual, min, max);
         if (gpuFans)
             current = SnapGpuDuty(current);
         var row = new StackPanel { Orientation = Orientation.Horizontal };
@@ -8121,7 +8147,6 @@ public partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
         };
         var readout = new TextBlock { Text = ((int)slider.Value).ToString(), Width = 64, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-        var ready = false;
         async Task Commit()
         {
             var value = gpuFans ? SnapGpuDuty((int)Math.Round(slider.Value)) : (int)Math.Round(slider.Value);
@@ -8164,13 +8189,7 @@ public partial class MainWindow : Window
 
             readout.Text = ((int)Math.Round(slider.Value)).ToString();
         };
-        WatchSlider(slider);
-        slider.AddHandler(System.Windows.Controls.Primitives.Thumb.DragCompletedEvent, new System.Windows.Controls.Primitives.DragCompletedEventHandler((_, _) =>
-        {
-            if (ready)
-                Observe(Commit(), "slider commit");
-        }));
-        ready = true;
+        WatchSlider(slider, () => Observe(Commit(), "slider commit"));
         row.Children.Add(slider);
         row.Children.Add(readout);
         return row;
@@ -8252,13 +8271,13 @@ public partial class MainWindow : Window
 
                 Paint();
             };
-            temp.LostMouseCapture += (_, _) =>
+            WatchSlider(temp, () =>
             {
                 points[index][0] = (int)Math.Round(temp.Value);
                 Save();
                 temp.Value = points[index][0];
-            };
-            duty.LostMouseCapture += (_, _) => { points[index][1] = (int)Math.Round(duty.Value); Save(); };
+            });
+            WatchSlider(duty, () => { points[index][1] = (int)Math.Round(duty.Value); Save(); });
             row.Children.Add(temp);
             row.Children.Add(duty);
             row.Children.Add(readout);
@@ -8274,7 +8293,7 @@ public partial class MainWindow : Window
             || storage.Replace(" ", "", StringComparison.Ordinal).Equals("onDevice", StringComparison.OrdinalIgnoreCase));
 
     private string ControlLabel(LiveDevice device, string controlId) =>
-        ModuleSurfaces.For(device.Module)?.ControlLabel(controlId) ?? "Unassigned";
+        ModuleParts.Surface(device.Module)?.ControlLabel(controlId) ?? "Unassigned";
 
     private static Dictionary<string, string> LightMap(ProfileDocument? profile)
     {
@@ -8306,7 +8325,7 @@ public partial class MainWindow : Window
 
     private UIElement LightingEditor(LiveDevice device)
     {
-        var surface = ModuleSurfaces.For(device.Module);
+        var surface = ModuleParts.Surface(device.Module);
         if (surface is not { HasLampEditor: true })
             return FlatLighting(device);
 
@@ -8467,15 +8486,16 @@ public partial class MainWindow : Window
         var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
         row.Children.Add(new TextBlock { Text = label, Width = 60, VerticalAlignment = VerticalAlignment.Center });
         var slider = new Slider { Minimum = 0, Maximum = 255, Value = value, Width = 240, VerticalAlignment = VerticalAlignment.Center };
-        WatchSlider(slider);
-        slider.LostMouseCapture += async (_, _) =>
+        async Task Commit()
         {
             _hub.UpdateSetting(device.Record.InstanceId, key, JsonSerializer.SerializeToElement((int)Math.Round(slider.Value)));
             if (device.Module.Caps().SoftwareLamps)
                 ShowApply(await _hub.ApplyActiveAsync(device));
             else
                 ShowApply(ApplyResult.Saved(device.Record.Nickname));
-        };
+        }
+
+        WatchSlider(slider, () => Observe(Commit(), "light color"));
         row.Children.Add(slider);
         return row;
     }
@@ -8499,7 +8519,7 @@ public partial class MainWindow : Window
             var time = Environment.TickCount64 / 1000.0;
             foreach (var device in _hub.Devices.Where(item => item.Module.Caps().SoftwareLamps && item.ModuleActive && item.Snapshot.Connected))
             {
-                var surface = ModuleSurfaces.For(device.Module);
+                var surface = ModuleParts.Surface(device.Module);
                 if (surface is null)
                     continue;
                 var settings = LightMap(_hub.ActiveProfile(device));
@@ -9038,7 +9058,7 @@ public partial class MainWindow : Window
                 continue;
             if (!string.IsNullOrWhiteSpace(promptEvent))
                 device.Snapshot.Values["promptEvent"] = "";
-            var prompt = VoidPrompt(previous, signature);
+            var prompt = HeadsetPrompt(previous, signature);
             if (prompt.Wav == "LinkEstablished.wav" && DateTime.UtcNow < device.QuietLinkPromptUntilUtc)
                 continue;
             if (prompt.Wav is null && string.IsNullOrWhiteSpace(prompt.Line))
@@ -9047,7 +9067,8 @@ public partial class MainWindow : Window
             var custom = prompt.Id is null ? null : PromptFile(profile, prompt.Id);
             if (custom is not null && PlayCue(custom, volume))
                 continue;
-            var cue = prompt.Wav is null ? null : System.IO.Path.Combine(CueSounds, prompt.Wav);
+            var folder = ModuleParts.Surface(device.Module)?.PromptFolder;
+            var cue = prompt.Wav is null || folder is null ? null : System.IO.Path.Combine(folder, prompt.Wav);
             if (cue is not null && File.Exists(cue) && PlayCue(cue, volume))
                 continue;
             if (!string.IsNullOrWhiteSpace(prompt.Line))
@@ -9145,16 +9166,9 @@ public partial class MainWindow : Window
         return stream.ToArray();
     }
 
-    private static readonly string CueSounds = System.IO.Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-        "Corsair",
-        "Corsair iCUE5 Software",
-        "sounds",
-        "default");
-
     private readonly record struct PromptCue(string? Id, string? Wav, string? Line);
 
-    private static PromptCue VoidPrompt(string? previous, string current)
+    private static PromptCue HeadsetPrompt(string? previous, string current)
     {
         var parts = current.Split('|');
         var link = parts.ElementAtOrDefault(0) ?? "";
@@ -9536,7 +9550,7 @@ public partial class MainWindow : Window
     private byte _mediaButtons;
 
     private bool OwnsDeviceInput(string path) =>
-        _hub.Modules.Any(module => ModuleSurfaces.For(module)?.OwnsInputPath(path) == true);
+        _hub.Modules.Any(module => ModuleParts.Surface(module)?.OwnsInputPath(path) == true);
 
     private void DispatchDeviceInput(string path, IntPtr rawHid)
     {
@@ -9548,7 +9562,7 @@ public partial class MainWindow : Window
         Marshal.Copy(rawHid + 8, payload, 0, payload.Length);
         foreach (var module in _hub.Modules)
         {
-            var surface = ModuleSurfaces.For(module);
+            var surface = ModuleParts.Surface(module);
             if (surface is null || !surface.TryReadButtons(path, payload, out var buttons))
                 continue;
             if (buttons != 0)
@@ -9563,7 +9577,7 @@ public partial class MainWindow : Window
         byte bit = 0;
         foreach (var module in _hub.Modules)
         {
-            var surface = ModuleSurfaces.For(module);
+            var surface = ModuleParts.Surface(module);
             if (surface is null || !surface.OwnsInputPath(path))
                 continue;
             bit = surface.MediaBit(virtualKey);

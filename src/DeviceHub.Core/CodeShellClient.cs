@@ -12,7 +12,13 @@ public static class CodeShellClient
     public const string PipeName = "DeviceHub.CodeShell";
     public const string ProcessName = "DeviceHub.CodeShell";
 
-    private static readonly ConcurrentDictionary<string, string> Workers = new(StringComparer.OrdinalIgnoreCase);
+    private const int ReloadPauseMs = 30_000;
+
+    private sealed record Worker(string Id, string Path, string Type);
+
+    private static readonly ConcurrentDictionary<string, Worker> Workers = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object ReloadGate = new();
+    private static long _nextReload;
 
     public static void Ensure()
     {
@@ -25,6 +31,14 @@ public static class CodeShellClient
         WaitForPing(8000);
     }
 
+    public static bool Has(string moduleId) => Workers.ContainsKey(moduleId);
+
+    public static void Stop()
+    {
+        Workers.Clear();
+        Send("stop", null, 1000);
+    }
+
     public static bool Load(string moduleId, string assemblyPath, string typeName)
     {
         Ensure();
@@ -35,20 +49,38 @@ public static class CodeShellClient
             return false;
         }
 
-        Workers[moduleId] = id;
+        Workers[moduleId] = new Worker(id, assemblyPath, typeName);
         Serilog.Log.Information("Code shell loaded {Worker} for {Module}", id, moduleId);
         return true;
     }
 
     public static JsonElement? Call(string moduleId, string body, int timeoutMs)
     {
-        if (!Workers.TryGetValue(moduleId, out var id))
+        if (!Workers.TryGetValue(moduleId, out var worker))
             return null;
-        var reply = Send("call", new { id, body }, timeoutMs);
+        var reply = Send("call", new { id = worker.Id, body }, timeoutMs);
+        if (WorkerIsGone(reply) && Reload(moduleId, worker))
+            reply = Send("call", new { id = worker.Id, body }, timeoutMs);
         if (reply is not { Ok: true, Body: { } text } || string.IsNullOrWhiteSpace(text))
             return null;
         using var doc = JsonDocument.Parse(text);
         return doc.RootElement.Clone();
+    }
+
+    // A code shell that was started again is empty, and one that ended does not answer.
+    private static bool WorkerIsGone(Reply? reply) =>
+        reply is null || reply.Error?.Contains("not loaded", StringComparison.OrdinalIgnoreCase) == true;
+
+    private static bool Reload(string moduleId, Worker worker)
+    {
+        lock (ReloadGate)
+        {
+            if (Environment.TickCount64 < _nextReload)
+                return false;
+            _nextReload = Environment.TickCount64 + ReloadPauseMs;
+            Serilog.Log.Warning("Code shell lost {Module}, loading it again", moduleId);
+            return Load(moduleId, worker.Path, worker.Type);
+        }
     }
 
     private static bool Ping() => Send("ping", null, 400) is { Ok: true };

@@ -1,6 +1,7 @@
+using DeviceHub.ModuleSdk;
 using System.Text.Json;
 
-namespace DeviceHub.Core;
+namespace DeviceHub.Modules.AsusMonitor;
 
 static class MonitorDdc
 {
@@ -91,7 +92,7 @@ static class MonitorDdc
         {
             if (MonitorInventory.WidgetCenterOwnsBus())
                 return null;
-            return CodeShellClient.Call("asus.monitor", JsonSerializer.Serialize(request), 20000);
+            return Hub.Services.Worker("asus.monitor", JsonSerializer.Serialize(request), 20000);
         }
     }
 }

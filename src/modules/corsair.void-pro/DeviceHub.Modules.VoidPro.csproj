@@ -6,10 +6,15 @@
     <Nullable>enable</Nullable>
     <AssemblyName>DeviceHub.Modules.VoidPro</AssemblyName>
     <RootNamespace>DeviceHub.Modules.VoidPro</RootNamespace>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\DeviceHub.ModuleSdk\DeviceHub.ModuleSdk.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\*" LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

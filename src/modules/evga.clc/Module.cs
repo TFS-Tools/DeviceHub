@@ -5,6 +5,9 @@ namespace DeviceHub.Modules.EvgaClc;
 
 public sealed class EvgaClcModule : IDeviceModule
 {
+    private const int StandardPump = 60;
+    private const int GapMs = 10_000;
+
     public string ModuleId => "evga.clc";
     public string DisplayName => "EVGA CLC 240";
     public string Manufacturer => "EVGA";
@@ -45,6 +48,14 @@ public sealed class EvgaClcModule : IDeviceModule
         var turn = new ModuleTurn { Snapshot = snapshot };
         foreach (var exchange in context.Exchanges.Where(item => item.Success && item.Response.Length > 0))
             ApplyStatus(state, snapshot, exchange.Response);
+        if (context.Exchanges.Any(item => item.Success))
+        {
+            // After sleep or without power the cooler no longer knows its settings.
+            if (Environment.TickCount64 - state.StatusMs > GapMs)
+                state.Written = "";
+            state.StatusMs = Environment.TickCount64;
+        }
+
         if (state.SawStatus)
             Publish(state, snapshot);
         if (context.Exchanges.Any(item => item.Success && item.Response.Length > 0 && AsetekProtocol.Parse(item.Response) is not null))
@@ -56,6 +67,8 @@ public sealed class EvgaClcModule : IDeviceModule
         return turn;
     }
 
+    // "hold" sends the active profile when the cooler does not have it yet and runs
+    // after every poll. "release" leaves the cooler on its standard curve.
     public ModuleTurn Apply(ModuleContext context)
     {
         var state = Load(context.OpaqueState);
@@ -64,9 +77,22 @@ public sealed class EvgaClcModule : IDeviceModule
         Publish(state, snapshot);
         var turn = new ModuleTurn { Snapshot = snapshot, OpaqueState = JsonSerializer.Serialize(state) };
         var settings = Settings(context.ProfileJson);
-        var packets = context.Action is "apply-light"
-            ? LightingPackets(settings)
+        var cooling = context.Action != "apply-light";
+        var packets = !cooling ? LightingPackets(settings)
+            : context.Action == "release" ? StandardPackets(settings)
             : CoolingPackets(settings);
+        if (cooling)
+        {
+            var wanted = string.Join(",", packets.Select(Convert.ToHexString));
+            if (context.Exchanges.Count > 0 && context.Exchanges.All(item => item.Success))
+                state.Written = wanted;
+            if (state.Written == wanted && (context.Exchanges.Count > 0 || context.Action is "hold" or "release"))
+            {
+                turn.Done = true;
+                turn.OpaqueState = JsonSerializer.Serialize(state);
+                return turn;
+            }
+        }
 
         if (AsetekProtocol.ContainsStore(packets))
         {
@@ -85,7 +111,7 @@ public sealed class EvgaClcModule : IDeviceModule
             foreach (var packet in packets)
                 turn.Requests.Add(Bulk(RequestId(context.Action, packet), packet, Purpose(context.Action, packet)));
         }
-        turn.Done = true;
+        turn.Done = !cooling;
         turn.OpaqueState = JsonSerializer.Serialize(state);
         return turn;
     }
@@ -94,11 +120,17 @@ public sealed class EvgaClcModule : IDeviceModule
     {
         var packets = new List<byte[]>
         {
-            AsetekProtocol.PumpCommand(ReadInt(settings, "pumpDuty", 60)),
+            AsetekProtocol.PumpCommand(ReadInt(settings, "pumpDuty", StandardPump)),
             FanCommand(settings),
         };
         return packets.Where(packet => !AsetekProtocol.ContainsStore(packet)).ToList();
     }
+
+    private static List<byte[]> StandardPackets(JsonElement settings) =>
+    [
+        AsetekProtocol.PumpCommand(Math.Max(StandardPump, ReadInt(settings, "pumpDuty", StandardPump))),
+        AsetekProtocol.FanProfileCommand([]),
+    ];
 
     public static List<byte[]> LightingPackets(JsonElement settings) =>
         AsetekProtocol.Lighting(
@@ -247,6 +279,8 @@ public sealed class EvgaClcModule : IDeviceModule
     private sealed class State
     {
         public bool SawStatus { get; set; }
+        public long StatusMs { get; set; }
+        public string Written { get; set; } = "";
         public double LiquidC { get; set; }
         public double? CpuC { get; set; }
         public int FanRpm { get; set; }

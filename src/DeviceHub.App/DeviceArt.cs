@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using DeviceHub.Core;
 using System.Windows;
@@ -8,9 +9,12 @@ using System.Windows.Shapes;
 
 namespace DeviceHub.App;
 
+// Shows the pictures that the modules bring along.
 public static class DeviceArt
 {
-    public static UIElement Preview(string moduleId, Color glow, double width = 520, double height = 230, bool enabled = true, ImageSource? photo = null)
+    private static readonly ConcurrentDictionary<string, ImageSource?> Pictures = new(StringComparer.OrdinalIgnoreCase);
+
+    public static UIElement Preview(LiveDevice device, Color glow, double width = 520, double height = 230, bool enabled = true)
     {
         var plate = new Grid { Width = width, Height = height };
         plate.Children.Add(new Ellipse
@@ -22,8 +26,7 @@ public static class DeviceArt
             Fill = new RadialGradientBrush(Color.FromArgb(enabled ? (byte)110 : (byte)40, glow.R, glow.G, glow.B), Colors.Transparent),
             IsHitTestVisible = false,
         });
-        var source = photo ?? (moduleId == "standard.keyboard" ? null : Source(moduleId));
-        if (source is not null)
+        if (Picture(device) is { } source)
         {
             plate.Children.Add(new Image
             {
@@ -35,15 +38,59 @@ public static class DeviceArt
         return plate;
     }
 
-    private static ImageSource? _coolerMark;
-    private static ImageSource? _gpuMark;
-    private static ImageSource? _systemMark;
-    private static ImageSource? _monitorMark;
+    // The module's picture, else one the user put into the Assets folder, else a simple drawing.
+    public static ImageSource? Picture(LiveDevice device, string? viewId = null)
+    {
+        var product = string.Join(" ", device.Record.Product, device.Record.Nickname, device.Hardware.Product,
+            device.Module.OfficialName(device.Record.VendorId, device.Record.ProductId));
+        foreach (var name in ModuleParts.Surface(device.Module)?.Pictures(viewId, product) ?? [])
+        {
+            if (Pictures.GetOrAdd(device.Module.ModuleId + " " + name, _ => Load(device.Module, name)) is { } picture)
+                return picture;
+        }
 
-    private static ImageSource CoolerMark() => _coolerMark ??= RenderMark(440, 216, DrawCooler);
-    private static ImageSource GpuMark() => _gpuMark ??= RenderMark(440, 216, DrawGpu);
-    private static ImageSource SystemMark() => _systemMark ??= RenderMark(440, 216, DrawBoard);
-    private static ImageSource MonitorMark() => _monitorMark ??= RenderMark(440, 216, DrawMonitor);
+        var slug = new string((device.Record.Product + "-" + device.Record.ProductId.ToString("X4"))
+            .Where(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_').ToArray());
+        foreach (var file in new[] { slug + ".jpg", slug + ".png", device.Record.VendorId.ToString("X4") + "_" + device.Record.ProductId.ToString("X4") + ".jpg" })
+        {
+            var path = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", file);
+            if (File.Exists(path) && Pictures.GetOrAdd(path, _ => Load(device.Module, path)) is { } own)
+                return own;
+        }
+
+        return Pictures.GetOrAdd("role " + device.Module.Caps().Role, _ => device.Module.Caps().Role switch
+        {
+            "cooler" => RenderMark(440, 216, DrawCooler),
+            "gpu" => RenderMark(440, 216, DrawGpu),
+            "system" => RenderMark(440, 216, DrawBoard),
+            "monitor" => RenderMark(440, 216, DrawMonitor),
+            _ => null,
+        });
+    }
+
+    private static ImageSource? Load(LoadedModule module, string name)
+    {
+        try
+        {
+            using var stream = System.IO.Path.IsPathRooted(name)
+                ? File.Exists(name) ? File.OpenRead(name) : null
+                : ModuleParts.Picture(module, name);
+            if (stream is null)
+                return null;
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.StreamSource = stream;
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.EndInit();
+            image.Freeze();
+            return image;
+        }
+        catch (Exception ex) when (ex is IOException or NotSupportedException or FileFormatException or UnauthorizedAccessException)
+        {
+            Serilog.Log.Warning(ex, "Picture {Name} of {Module} was not loaded.", name, module.ModuleId);
+            return null;
+        }
+    }
 
     private static ImageSource RenderMark(int width, int height, Action<DrawingContext, double, double> paint)
     {
@@ -133,147 +180,5 @@ public static class DeviceArt
         {
             return source;
         }
-    }
-
-    public static ImageSource? ProductPhoto(LiveDevice device)
-    {
-        if (device.Module.ModuleId == "evga.clc")
-            return TryLoadOutput("clc.png") ?? TryLoadPack("clc.png") ?? TryLoadOutput("clc.jpg") ?? TryLoadPack("clc.jpg") ?? CoolerMark();
-        if (device.Module.ModuleId == "asus.tuf-gpu")
-            return TryLoadOutput("tuf-5080.png") ?? TryLoadPack("tuf-5080.png") ?? GpuMark();
-        if (device.Module.ModuleId == "common.system")
-            return SystemMark();
-        if (device.Module.ModuleId == "asus.monitor")
-            return MonitorMark();
-        if (!device.Module.IsKeyboard())
-            return null;
-        var product = device.Record.Product + " " + device.Record.Nickname + " " + device.Hardware.Product;
-        if (device.Module.OfficialName(device.Record.VendorId, device.Record.ProductId) is { } known
-                && known.Contains("K200", StringComparison.OrdinalIgnoreCase)
-            || product.Contains("K200", StringComparison.OrdinalIgnoreCase))
-            return TryLoadOutput("k200.jpg") ?? TryLoadPack("k200.jpg");
-
-        var slug = new string((device.Record.Product + "-" + device.Record.ProductId.ToString("X4"))
-            .Where(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_').ToArray());
-        return TryLoadOutput(slug + ".jpg") ?? TryLoadOutput(slug + ".png")
-            ?? TryLoadOutput(device.Record.VendorId.ToString("X4") + "_" + device.Record.ProductId.ToString("X4") + ".jpg");
-    }
-
-    public static ImageSource Source(string moduleId, string? viewId = null)
-    {
-        try
-        {
-            if (moduleId == "logitech.g604" && viewId is "top" or "side" or "front")
-            {
-                var file = viewId == "side" ? "g604-side.png" : "g604-top.png";
-                return TryLoadOutput(file) ?? TryLoadPack(file) ?? LoadPack("g604.jpg");
-            }
-
-            if (moduleId == "corsair.void-pro" && viewId is "top" or "side" or "front")
-                return TryLoadOutput("void-elite-side.png") ?? TryLoadPack("void-elite-side.png") ?? LoadPack("void-elite-side.png");
-
-            var installed = InstalledImage(moduleId, viewId);
-            if (installed is not null)
-                return installed;
-
-            if (moduleId == "evga.clc")
-                return TryLoadOutput("clc.png") ?? TryLoadPack("clc.png") ?? TryLoadOutput("clc.jpg") ?? TryLoadPack("clc.jpg") ?? CoolerMark();
-            if (moduleId == "asus.tuf-gpu")
-                return TryLoadOutput("tuf-5080.png") ?? TryLoadPack("tuf-5080.png") ?? GpuMark();
-            if (moduleId == "common.system")
-                return SystemMark();
-            if (moduleId == "asus.monitor")
-                return MonitorMark();
-            if (moduleId == "standard.keyboard")
-                return TryLoadOutput("k200.jpg") ?? TryLoadPack("k200.jpg") ?? LoadPack("k200.jpg");
-
-            var fallback = moduleId switch
-            {
-                "corsair.void-pro" => "void-elite.png",
-                "logitech.g604" => "g604-top.png",
-                _ => "g604.jpg",
-            };
-            return TryLoadPack(fallback) ?? TryLoadOutput(fallback) ?? LoadPack("g604.jpg");
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Warning(ex, "Artwork for {Module} {View} was not loaded.", moduleId, viewId);
-            return LoadPack("g604.jpg");
-        }
-    }
-
-    private static ImageSource? InstalledImage(string moduleId, string? viewId)
-    {
-        try
-        {
-            if (moduleId == "corsair.void-pro")
-            {
-                var local = viewId is "top" or "side" or "front"
-                    ? TryLoadOutput("void-elite-side.png") ?? TryLoadPack("void-elite-side.png")
-                    : TryLoadOutput("void-elite.png") ?? TryLoadPack("void-elite.png");
-                if (local is not null)
-                    return local;
-            }
-
-            if (moduleId == "logitech.g604")
-            {
-                var root = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LGHUB");
-                if (Directory.Exists(root))
-                {
-                    var name = viewId == "side" ? "side.png" : viewId is "top" or "front" ? "front.png" : "g604.png";
-                    var match = Directory.EnumerateFiles(root, name, SearchOption.AllDirectories)
-                        .FirstOrDefault(path => path.Contains("g604", StringComparison.OrdinalIgnoreCase));
-                    if (match is not null)
-                        return LoadFile(match);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Debug(ex, "Installed artwork for {Module} was not loaded.", moduleId);
-        }
-
-        return null;
-    }
-
-    private static ImageSource LoadFile(string path)
-    {
-        var image = new BitmapImage();
-        image.BeginInit();
-        image.UriSource = new Uri(path);
-        image.CacheOption = BitmapCacheOption.OnLoad;
-        image.EndInit();
-        image.Freeze();
-        return image;
-    }
-
-    private static ImageSource? TryLoadOutput(string file)
-    {
-        var path = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", file);
-        return File.Exists(path) ? LoadFile(path) : null;
-    }
-
-    private static ImageSource? TryLoadPack(string file)
-    {
-        try
-        {
-            return LoadPack(file);
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Debug(ex, "Pack artwork {File} was not found.", file);
-            return null;
-        }
-    }
-
-    private static ImageSource LoadPack(string file)
-    {
-        var image = new BitmapImage();
-        image.BeginInit();
-        image.UriSource = new Uri($"pack://application:,,,/Assets/{file}", UriKind.Absolute);
-        image.CacheOption = BitmapCacheOption.OnLoad;
-        image.EndInit();
-        image.Freeze();
-        return image;
     }
 }

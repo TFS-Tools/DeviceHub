@@ -16,11 +16,16 @@ public sealed class StandardKeyboardModule : IDeviceModule
 
     public IReadOnlyList<VendorProcessName> VendorProcesses { get; } =
     [
-        new() { Product = "Logitech G HUB", ImageName = "lghub.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech G HUB", ImageName = "lghub_agent.exe", Manufacturer = "Logitech" },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*updater*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*tray*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*crashpad*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*software_manager*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*sso*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*", Manufacturer = "Logitech" },
         new() { Product = "Logi Options+", ImageName = "logioptionsplus.exe", Manufacturer = "Logitech" },
         new() { Product = "Logi Options+", ImageName = "logioptionsplus_agent.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech Gaming Software", ImageName = "LCore.exe", Manufacturer = "Logitech" },
+        new() { Product = "Logitech Gaming Software", ImageName = "LCore*", Manufacturer = "Logitech" },
+        new() { Product = "Logitech Gaming Software", ImageName = "LGS.exe", Manufacturer = "Logitech" },
     ];
 
     public FeatureCatalog Catalog { get; } = KeyboardCatalog.Build();

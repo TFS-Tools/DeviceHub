@@ -6,7 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using DeviceHub.ModuleSdk;
 
-namespace DeviceHub.Core;
+namespace DeviceHub.Modules.AsusMonitor;
 
 public sealed class MonitorSession : IProtocolSession
 {
@@ -76,7 +76,7 @@ public sealed class MonitorSession : IProtocolSession
             }
             catch (Exception ex)
             {
-                Serilog.Log.Warning(ex, "Monitor {Call} failed for {Serial}", request.HostCall, _serial);
+                Hub.Warning(ex, "Monitor {Call} failed for {Serial}", request.HostCall, _serial);
                 return (false, Array.Empty<byte>(), 0, ex.Message);
             }
         });
@@ -187,7 +187,7 @@ public sealed class MonitorInfo
                 MonitorInventory.MarkCleaning(Serial);
         }
 
-        var display = WindowsDisplay.Read(DeviceName);
+        var display = Hub.Services.Display.Read(DeviceName);
         var firmware = MonitorInventory.WidgetFirmware(Serial);
         return JsonSerializer.Serialize(new
         {
@@ -258,7 +258,7 @@ public sealed class MonitorInfo
         if (!cleaning && args.TryGetProperty("windows", out var windowsFirst) && windowsFirst.ValueKind == JsonValueKind.Object
             && windowsFirst.TryGetProperty("hdr", out var hdrFirst))
         {
-            if (WindowsDisplay.SetHdr(DeviceName, ReadFlag(hdrFirst)))
+            if (Hub.Services.Display.SetHdr(DeviceName, ReadFlag(hdrFirst)))
                 written.Add("HDR");
         }
 
@@ -283,14 +283,14 @@ public sealed class MonitorInfo
             var height = ReadInt(windows, "height");
             var refresh = ReadInt(windows, "refresh");
             if (width is > 0 && height is > 0 && refresh is > 0
-                && WindowsDisplay.SetMode(DeviceName, width.Value, height.Value, refresh.Value))
+                && Hub.Services.Display.SetMode(DeviceName, width.Value, height.Value, refresh.Value))
                 written.Add("display mode");
         }
 
         if (written.Count > 0)
-            Serilog.Log.Information("Monitor {Serial} {Device} wrote {Written}", Serial, DeviceName, string.Join(", ", written));
+            Hub.Information("Monitor {Serial} {Device} wrote {Written}", Serial, DeviceName, string.Join(", ", written));
         else
-            Serilog.Log.Warning("Monitor {Serial} {Device} apply produced no writes from {Json}", Serial, DeviceName, args.GetRawText());
+            Hub.Warning("Monitor {Serial} {Device} apply produced no writes from {Json}", Serial, DeviceName, args.GetRawText());
         return written;
     }
 
@@ -422,11 +422,11 @@ public static class MonitorInventory
             if (repaired == json)
                 return;
             File.WriteAllText(path, repaired);
-            Serilog.Log.Information("Restored a spliced Display Widget Center capability string at {Path}", path);
+            Hub.Information("Restored a spliced Display Widget Center capability string at {Path}", path);
         }
         catch (Exception ex)
         {
-            Serilog.Log.Debug(ex, "Display Widget Center capability file was not repaired.");
+            Hub.Debug(ex, "Display Widget Center capability file was not repaired.");
         }
     }
 
@@ -491,7 +491,11 @@ public static class MonitorInventory
 
     private static MonitorInfo? FindLocked(string serial, string? deviceName)
     {
-        var items = ListLocked();
+        return Pick(ListLocked(), serial, deviceName);
+    }
+
+    public static MonitorInfo? Pick(IReadOnlyList<MonitorInfo> items, string serial, string? deviceName)
+    {
         if (LooksPath(deviceName))
         {
             var byPath = items.FirstOrDefault(item => item.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase));
@@ -507,6 +511,9 @@ public static class MonitorInventory
             var match = items.FirstOrDefault(item => item.Serial.Equals(serial, StringComparison.OrdinalIgnoreCase));
             if (match is not null)
                 return match;
+            // This monitor is off. Its output number may already belong to another
+            // one, so only a monitor whose serial is not known yet may stand in.
+            items = items.Where(item => LooksTemporary(item.Serial)).ToList();
         }
 
         if (!string.IsNullOrWhiteSpace(deviceName))
@@ -530,6 +537,7 @@ public static class MonitorInventory
 
     private static readonly object Gate = new();
     private static readonly Dictionary<string, DateTimeOffset> CleaningUntil = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, WmiMonitor> SeenMonitors = new(StringComparer.OrdinalIgnoreCase);
     private static string Listed = "";
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> WritesWaiting = new(StringComparer.OrdinalIgnoreCase);
@@ -582,12 +590,12 @@ public static class MonitorInventory
             }
             catch (Exception ex)
             {
-                Serilog.Log.Debug(ex, "A display could not be queried.");
+                Hub.Debug(ex, "A display could not be queried.");
             }
 
             return true;
         }, IntPtr.Zero);
-        var list = AssignSerials(found, wmi, known)
+        var list = AssignSerials(found, wmi)
             .GroupBy(item => item.DeviceName, StringComparer.OrdinalIgnoreCase)
             .Select(group => group.First())
             .ToList();
@@ -595,17 +603,17 @@ public static class MonitorInventory
         if (signature != Listed)
         {
             Listed = signature;
-            Serilog.Log.Information("ASUS displays: {Items}",
+            Hub.Information("ASUS displays: {Items}",
                 string.Join("; ", list.Select(item => item.Serial + " " + item.DeviceName + " " + UidOf(item.DeviceId))));
         }
 
         return list;
     }
 
-    private static List<MonitorInfo> AssignSerials(List<MonitorInfo> found, IReadOnlyList<WmiMonitor> wmi, IReadOnlySet<string> known)
+    private static List<MonitorInfo> AssignSerials(List<MonitorInfo> found, IReadOnlyList<WmiMonitor> wmi)
     {
         var unused = wmi
-            .Where(item => IsAsus(item.Name, item.Name, item.InstanceId, "", item.Serial, known))
+            .Where(item => IsRog(item.Name))
             .ToList();
         var assigned = new List<MonitorInfo>();
         foreach (var item in found)
@@ -633,19 +641,42 @@ public static class MonitorInventory
 
         for (var i = 0; i < assigned.Count; i++)
         {
-            if (!LooksTemporary(assigned[i].Serial) || unused.Count == 0)
+            if (!LooksTemporary(assigned[i].Serial) && !assigned[i].Serial.StartsWith("UID", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (unused.Count == 0)
                 continue;
             var uid = UidOf(assigned[i].DeviceId);
-            if (string.IsNullOrWhiteSpace(uid))
+            var serial = SerialFor(uid, unused.Select(row => (UidOf(row.InstanceId), row.Serial)).ToList());
+            if (unused.FirstOrDefault(row => row.Serial == serial) is not { } chosen)
                 continue;
-            var leftover = unused.FirstOrDefault(row => uid.Equals(UidOf(row.InstanceId), StringComparison.OrdinalIgnoreCase));
-            if (leftover is null)
-                continue;
-            unused.Remove(leftover);
-            assigned[i] = WithIdentity(assigned[i], leftover.Serial, leftover.Name);
+            unused.Remove(chosen);
+            assigned[i] = WithIdentity(assigned[i], chosen.Serial, chosen.Name);
         }
 
         return assigned;
+    }
+
+    // The UID names the output the monitor is plugged into. Without a match the
+    // serial stays open: a guess would hand one monitor the other one's profile.
+    public static string? SerialFor(string uid, IReadOnlyList<(string Uid, string Serial)> rows)
+    {
+        if (uid.Length > 0)
+            return rows.FirstOrDefault(row => row.Uid.Equals(uid, StringComparison.OrdinalIgnoreCase)).Serial;
+        return rows.Count == 1 ? rows[0].Serial : null;
+    }
+
+    // Windows lists every monitor an output ever drove, also the ones that are
+    // switched off. Only the one in use carries the active flag.
+    public static int ActiveMonitorIndex(IReadOnlyList<uint> flags)
+    {
+        const uint active = 1;
+        for (var index = 0; index < flags.Count; index++)
+        {
+            if ((flags[index] & active) != 0)
+                return index;
+        }
+
+        return 0;
     }
 
     private static bool LooksTemporary(string serial) =>
@@ -698,24 +729,24 @@ public static class MonitorInventory
         if (!GetMonitorInfo(hMonitor, ref info) || string.IsNullOrWhiteSpace(info.Device))
             yield break;
 
-        var monitorDevice = ReadDisplayDevice(info.Device, 0);
+        var monitorDevice = ReadActiveMonitor(info.Device);
         if (string.IsNullOrWhiteSpace(monitorDevice.DeviceId) && string.IsNullOrWhiteSpace(monitorDevice.DeviceString))
             yield break;
 
         var matched = MatchWmi(wmi, monitorDevice.DeviceId) ?? MatchWmi(wmi, info.Device);
+        if (matched is not null && !IsRog(matched.Name))
+            matched = null;
         var description = FirstNonEmpty(monitorDevice.DeviceString);
         var model = FirstNonEmpty(
             ParseModel(monitorDevice.DeviceString),
             ParseModel(monitorDevice.DeviceId),
             ParseModel(description),
-            "ASUS display");
-        var serial = FirstNonEmpty(
-            matched?.Serial,
-            ParseSerial(monitorDevice.DeviceId));
-        if (string.IsNullOrWhiteSpace(serial))
-            serial = info.Device.Replace(@"\\.\", "");
-        if (!IsAsus(model, description, monitorDevice.DeviceId, monitorDevice.DeviceString, serial, known))
+            matched is not null ? ParseModel(matched.Name) : "");
+        if (!IsRog(model) && !IsRog(description) && !IsRog(monitorDevice.DeviceString) && matched is null)
             yield break;
+        var serial = FirstNonEmpty(matched?.Serial, ParseSerial(monitorDevice.DeviceId));
+        if (string.IsNullOrWhiteSpace(serial) || LooksTemporary(serial) || serial.StartsWith("UID", StringComparison.OrdinalIgnoreCase))
+            serial = info.Device.Replace(@"\\.\", "");
 
         yield return new MonitorInfo
         {
@@ -745,7 +776,7 @@ public static class MonitorInventory
             EngageHdrSignal(device, value);
         var ok = MonitorDdc.TrySet(device, code, value);
         if (!ok)
-            Serilog.Log.Warning("SetVCP {Code:X2}={Value} did not stick on {Device}", code, value, device);
+            Hub.Warning("SetVCP {Code:X2}={Value} did not stick on {Device}", code, value, device);
         return ok;
     }
 
@@ -756,24 +787,24 @@ public static class MonitorInventory
     private static bool LeaveHdrPicture(string device)
     {
         var picture = ReadHdrPicture(device);
-        var windows = WindowsDisplay.Read(device).Hdr;
+        var windows = Hub.Services.Display.Read(device).Hdr;
         if (picture is < 0x100 && !windows)
             return true;
         if (windows)
         {
-            if (!WindowsDisplay.SetHdr(device, false))
+            if (!Hub.Services.Display.SetHdr(device, false))
             {
-                Serilog.Log.Warning("Windows HDR stayed on for {Device}, so GameVisual was not changed", device);
+                Hub.Warning("Windows HDR stayed on for {Device}, so GameVisual was not changed", device);
                 return false;
             }
 
-            Serilog.Log.Information("Windows HDR off on {Device} before GameVisual", device);
+            Hub.Information("Windows HDR off on {Device} before GameVisual", device);
             Thread.Sleep(3000);
         }
 
-        if (WindowsDisplay.Read(device).Hdr)
+        if (Hub.Services.Display.Read(device).Hdr)
         {
-            Serilog.Log.Warning("Windows HDR came back on {Device}, so the HDR picture was left in place", device);
+            Hub.Warning("Windows HDR came back on {Device}, so the HDR picture was left in place", device);
             return false;
         }
 
@@ -782,7 +813,7 @@ public static class MonitorInventory
             return true;
         if (picture is null)
         {
-            Serilog.Log.Warning("HDR picture could not be read on {Device}, so GameVisual was not changed", device);
+            Hub.Warning("HDR picture could not be read on {Device}, so GameVisual was not changed", device);
             return false;
         }
 
@@ -791,7 +822,7 @@ public static class MonitorInventory
         Thread.Sleep(3000);
         var cleared = MonitorDdc.TrySet(device, 0xE2, 0) && ReadHdrPicture(device) is < 0x100;
         if (!cleared)
-            Serilog.Log.Warning("HDR picture stayed on {Device}, so GameVisual was not changed", device);
+            Hub.Warning("HDR picture stayed on {Device}, so GameVisual was not changed", device);
         return cleared;
     }
 
@@ -810,16 +841,16 @@ public static class MonitorInventory
     // The panel ignores an HDR picture word until Windows is sending an HDR signal.
     private static void EngageHdrSignal(string device, uint value)
     {
-        var state = WindowsDisplay.Read(device);
+        var state = Hub.Services.Display.Read(device);
         if (state.Hdr)
             return;
-        if (!WindowsDisplay.SetHdr(device, true))
+        if (!Hub.Services.Display.SetHdr(device, true))
         {
-            Serilog.Log.Warning("Windows HDR stayed off for {Device}, so HDR picture {Value} was left unchanged", device, value);
+            Hub.Warning("Windows HDR stayed off for {Device}, so HDR picture {Value} was left unchanged", device, value);
             return;
         }
 
-        Serilog.Log.Information("Windows HDR on for {Device} before HDR picture {Value}", device, value);
+        Hub.Information("Windows HDR on for {Device} before HDR picture {Value}", device, value);
         Thread.Sleep(2500);
     }
 
@@ -875,7 +906,7 @@ public static class MonitorInventory
             return false;
         var ok = MonitorDdc.TryToggle(device, 0xFD, on, off, out var before, out var after);
         if (!ok)
-            Serilog.Log.Warning("FD switch on {On:X4} off {Off:X4} did not stick on {Device} (before {Before:X4}, after {After:X4})", on, off, device, before, after);
+            Hub.Warning("FD switch on {On:X4} off {Off:X4} did not stick on {Device} (before {Before:X4}, after {After:X4})", on, off, device, before, after);
         return ok;
     }
 
@@ -900,7 +931,7 @@ public static class MonitorInventory
             return false;
         var ok = MonitorDdc.TryToggle(device, 0xFC, on, off, out var before, out var after);
         if (!ok)
-            Serilog.Log.Warning("FC switch on {On:X4} off {Off:X4} did not stick on {Device} (before {Before:X4}, after {After:X4})", on, off, device, before, after);
+            Hub.Warning("FC switch on {On:X4} off {Off:X4} did not stick on {Device} (before {Before:X4}, after {After:X4})", on, off, device, before, after);
         return ok;
     }
 
@@ -912,10 +943,18 @@ public static class MonitorInventory
         return SetMonitorBrightness(monitor, native);
     }
 
+    private static bool IsRog(string? text) =>
+        !string.IsNullOrWhiteSpace(text)
+        && (text.Contains("XG32UCWMG", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("XG32", StringComparison.OrdinalIgnoreCase));
+
     private static bool IsAsus(string model, string description, string deviceId, string deviceString, string serial, IReadOnlySet<string> known)
     {
         var text = string.Join(" ", model, description, deviceId, deviceString, serial);
-        return text.Contains("AUS", StringComparison.OrdinalIgnoreCase)
+        if (text.Contains("SAMSUNG", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return text.Contains("ASUS", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("ROG", StringComparison.OrdinalIgnoreCase)
             || model.StartsWith("XG", StringComparison.OrdinalIgnoreCase)
             || known.Contains(serial);
     }
@@ -999,9 +1038,14 @@ public static class MonitorInventory
         }
         catch (Exception ex)
         {
-            Serilog.Log.Debug(ex, "WmiMonitorID was not available.");
+            Hub.Debug(ex, "WmiMonitorID was not available.");
         }
 
+        // While displays come and go this list can miss one for a moment. The
+        // monitor on an output keeps its serial until Windows reports another.
+        foreach (var item in items.Where(item => item.Serial.Length > 0))
+            SeenMonitors[item.InstanceId] = item;
+        items.AddRange(SeenMonitors.Values.Where(seen => !items.Any(item => item.InstanceId.Equals(seen.InstanceId, StringComparison.OrdinalIgnoreCase))).ToList());
         return items;
     }
 
@@ -1074,12 +1118,21 @@ public static class MonitorInventory
         return new string(chars).Trim();
     }
 
-    private static DisplayDeviceInfo ReadDisplayDevice(string device, uint index)
+    private static DisplayDeviceInfo ReadActiveMonitor(string device)
     {
-        var data = new DisplayDevice { Size = Marshal.SizeOf<DisplayDevice>() };
-        if (!EnumDisplayDevices(device, index, ref data, 1) && !EnumDisplayDevices(device, index, ref data, 0))
+        var found = new List<DisplayDevice>();
+        for (uint index = 0; index < 32; index++)
+        {
+            var data = new DisplayDevice { Size = Marshal.SizeOf<DisplayDevice>() };
+            if (!EnumDisplayDevices(device, index, ref data, 1) && !EnumDisplayDevices(device, index, ref data, 0))
+                break;
+            found.Add(data);
+        }
+
+        if (found.Count == 0)
             return new DisplayDeviceInfo("", "", "");
-        return new DisplayDeviceInfo(data.DeviceName ?? "", data.DeviceString ?? "", data.DeviceID ?? "");
+        var active = found[ActiveMonitorIndex(found.Select(item => item.StateFlags).ToList())];
+        return new DisplayDeviceInfo(active.DeviceName ?? "", active.DeviceString ?? "", active.DeviceID ?? "");
     }
 
     private static string Slug(string text)

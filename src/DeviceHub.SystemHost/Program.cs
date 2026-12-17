@@ -26,8 +26,14 @@ Dispatcher.Start();
 
 // Sensor readings live in memory and are served over the pipe; nothing here
 // touches the disk.
-while (true)
+while (!Dispatcher.Stopping)
 {
+    if (!Dispatcher.SensorsWanted)
+    {
+        Dispatcher.Wake.WaitOne(1000);
+        continue;
+    }
+
     try
     {
         computer.Accept(visitor);
@@ -44,8 +50,12 @@ while (true)
     {
     }
 
-    Thread.Sleep(500);
+    Dispatcher.Wake.WaitOne(500);
 }
+
+// The answer to "stop" is still on its way.
+Thread.Sleep(200);
+computer.Close();
 
 static void EnsurePawnIo()
 {

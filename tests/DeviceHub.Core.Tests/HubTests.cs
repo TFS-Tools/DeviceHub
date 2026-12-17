@@ -93,24 +93,41 @@ public class ProfileTests
         var db = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LGHUB", "settings.db");
         if (!File.Exists(db))
             return;
-        var items = ManufacturerImport.Scan("logitech.g604");
+        var items = new GHubImport().Scan().ToList();
         Assert.Contains(items, item => item.CompleteProfile && item.Settings.ContainsKey("reportRateMs"));
         Assert.Contains(items, item => !item.CompleteProfile && item.Title.StartsWith("DPI stages", StringComparison.Ordinal));
-        Assert.Equal(1, ManufacturerImport.NormalizeReportRateMs(1000));
+        Assert.Equal(1, ReportRate.NormalizeMs(1000));
     }
 }
 
 public class WatchTests
 {
+    internal static readonly List<VendorProcessName> Programs =
+        new IDeviceModule[] { new G604Module(), new VoidProModule(), new DeviceHub.Modules.StandardKeyboard.StandardKeyboardModule() }
+            .SelectMany(module => ManufacturerWatch.Owned(module.ModuleId, module.VendorProcesses)).ToList();
+
+    // Mouse and keyboard name the same program. Both have to be warned about.
+    [Fact]
+    public void OneProgramCanDisturbDevicesOfTwoModules()
+    {
+        DeviceRecord[] records =
+        [
+            new() { InstanceId = "m1", ModuleId = "logitech.g604", Enabled = true },
+            new() { InstanceId = "k1", ModuleId = "standard.keyboard", Enabled = true },
+        ];
+        var conflicts = ManufacturerWatch.EvaluateScoped([new RunningImage("lghub.exe", 5)], records, Programs);
+        Assert.All(records, record => Assert.Contains(conflicts, item => item.Concerns(record)));
+    }
+
     [Fact]
     public void IcueIsQuietWithoutACorsairDevice()
     {
         var running = new[] { new RunningImage("iCUE.exe", 10) };
         var records = new[]
         {
-            new DeviceRecord { InstanceId = "k1", Manufacturer = "Logitech", Enabled = true, Product = "K200" },
+            new DeviceRecord { InstanceId = "k1", ModuleId = "standard.keyboard", Manufacturer = "Logitech", Enabled = true, Product = "K200" },
         };
-        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, new HashSet<string> { "k1" }, []);
+        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, Programs);
         Assert.Empty(conflicts);
     }
 
@@ -120,9 +137,9 @@ public class WatchTests
         var running = new[] { new RunningImage("lghub_agent", 42) };
         var records = new[]
         {
-            new DeviceRecord { InstanceId = "m1", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
+            new DeviceRecord { InstanceId = "m1", ModuleId = "logitech.g604", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
         };
-        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, new HashSet<string> { "m1" }, []);
+        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, Programs);
         Assert.Single(conflicts);
         Assert.Equal(42, conflicts[0].Pid);
     }
@@ -133,9 +150,9 @@ public class WatchTests
         var running = new[] { new RunningImage("lghub_overlay", 88) };
         var records = new[]
         {
-            new DeviceRecord { InstanceId = "m1", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
+            new DeviceRecord { InstanceId = "m1", ModuleId = "logitech.g604", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
         };
-        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, new HashSet<string> { "m1" }, []);
+        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, Programs);
         Assert.Single(conflicts);
         Assert.Equal("Logitech", conflicts[0].Manufacturer);
     }
@@ -150,9 +167,9 @@ public class WatchTests
         };
         var records = new[]
         {
-            new DeviceRecord { InstanceId = "m1", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
+            new DeviceRecord { InstanceId = "m1", ModuleId = "logitech.g604", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
         };
-        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, new HashSet<string> { "m1" }, []);
+        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, Programs);
         Assert.Contains(conflicts, item => item.ImageName.Contains("agent", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(conflicts, item => item.ImageName.Contains("tray", StringComparison.OrdinalIgnoreCase));
     }
@@ -163,9 +180,9 @@ public class WatchTests
         var running = new[] { new RunningImage("lghub_system_tray.exe", 9) };
         var records = new[]
         {
-            new DeviceRecord { InstanceId = "m1", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
+            new DeviceRecord { InstanceId = "m1", ModuleId = "logitech.g604", Manufacturer = "Logitech", Enabled = true, Product = "G604" },
         };
-        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, new HashSet<string> { "m1" }, []);
+        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, Programs);
         Assert.Empty(conflicts);
     }
 
@@ -175,9 +192,9 @@ public class WatchTests
         var running = new[] { new RunningImage("lghub_updater.exe", 7) };
         var records = new[]
         {
-            new DeviceRecord { InstanceId = "m1", Manufacturer = "Logitech", Enabled = true },
+            new DeviceRecord { InstanceId = "m1", ModuleId = "logitech.g604", Manufacturer = "Logitech", Enabled = true },
         };
-        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, new HashSet<string> { "m1" }, []);
+        var conflicts = ManufacturerWatch.EvaluateScoped(running, records, Programs);
         Assert.Empty(conflicts);
     }
 }
@@ -504,7 +521,7 @@ public class DeviceModuleTests
         Assert.Equal("DPI", module.Catalog.Pages.First(page => page.Id == "dpi").Title);
         Assert.Contains(module.Catalog.Pages.First(page => page.Id == "details").Fields, field => field.Key == "reportRateMs");
         Assert.DoesNotContain(module.Catalog.Pages.First(page => page.Id == "details").Fields, field => field.Key is "storage" or "pollMs");
-        Assert.Contains(module.VendorProcesses, item => item.ImageName.Equals("lghub_agent.exe", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(module.VendorProcesses, item => item.ImageName == "lghub*" && item.BlocksDeviceAccess);
         Assert.Contains(module.Catalog.Pages.First(page => page.Id == "macros").Fields, field => field.Kind == "macro-library");
         Assert.DoesNotContain(module.Catalog.Pages.First(page => page.Id == "macros").Fields, field => field.Kind == "bindings");
         var side = Assert.Single(module.Layout.Views, view => view.Id == "side");
@@ -586,7 +603,7 @@ public class DeviceModuleTests
             ProfileJson = """{"settings":{"storage":"software"}}""",
             OpaqueState = """{"phase":"poll","identityConfirmed":true,"spyStarted":true,"spyCountRead":true,"spyMapRead":true,"spyMapWritten":true,"spyMapVerified":true,"onboardMode":1,"features":{"33040":10,"33024":4}}""",
         });
-        Assert.Contains(host.Requests, request => request.Id == "host-mode" && request.Buffer[4] == 2);
+        Assert.Contains(host.Requests, request => request.Id == "onboard-mode-set" && request.Buffer[4] == 2);
 
         var scroll = module.Poll(new ModuleContext
         {
@@ -1312,14 +1329,9 @@ public class DeviceModuleTests
         Assert.Equal("mute", snapshot.HighlightControlId);
         VoidProModule.Parse([0x64, 0x01, 40, 177, 1], snapshot, state, turn);
         Assert.Equal("volume", snapshot.HighlightControlId);
-        Assert.Equal("connected", CorsairAudio.LinkName(177));
-        Assert.Equal("disconnected", CorsairAudio.LinkName(52));
-        Assert.True(CorsairAudio.LinkOnline("connected"));
-        Assert.True(CorsairAudio.LinkOnline("wired"));
-        Assert.Equal("connected", CorsairAudio.LinkName(179));
-        Assert.False(CorsairAudio.LinkOnline("disconnected"));
-        Assert.False(CorsairAudio.LinkOnline("searching"));
-        Assert.False(CorsairAudio.LinkOnline("lost"));
+        Assert.Equal("connected", VoidReports.LinkName(177));
+        Assert.Equal("disconnected", VoidReports.LinkName(52));
+        Assert.Equal("connected", VoidReports.LinkName(179));
         Assert.False(VendorHidSession.IsTransportLost(1167));
         Assert.True(VendorHidSession.IsTransportLost(6));
         Assert.False(VendorHidSession.IsTransportLost(31));
@@ -1492,15 +1504,18 @@ public class DeviceModuleTests
     [Fact]
     public void DevicesAreNamedByManufacturerAndModel()
     {
-        Assert.Equal("Logitech G604", DeviceNaming.Official("Logitech G604", "Logitech", "USB Receiver", "USB Receiver", 0x046D));
-        Assert.Equal("Corsair VOID", DeviceNaming.Official("Corsair VOID", "Corsair", "Hid Interface", "", 0x1B1C));
-        Assert.Equal("Corsair headset", DeviceNaming.Official("Corsair headset", "Corsair", "Hid Interface", "", 0x1B1C));
-        Assert.Equal("Corsair VOID ELITE Wireless", DeviceNaming.Official("Corsair VOID", "Corsair", "Hid Interface", "", 0x1B1C, 0x0A51));
-        Assert.Equal("Corsair HS80 RGB Wireless", DeviceNaming.Official("Corsair headset", "Corsair", "Hid Interface", "", 0x1B1C, 0x0A6B));
-        Assert.Equal("Corsair HS80 RGB Wireless", DeviceNaming.Official("Corsair headset", "Corsair", "HS80 RGB Wireless", "", 0x1B1C));
-        Assert.Equal("Logitech K200", DeviceNaming.Official("Logitech K200", "Logitech", "K200", "", 0x046D));
-        Assert.Equal("Logitech K200", DeviceNaming.Official("Standard keyboard", "Logitech", "USB Keyboard", "", 0x046D, 0x031D));
-        Assert.Equal("Logitech K200", DeviceNaming.Official("Standard keyboard", "ASMedia", "USB Keyboard", "ASM107x HID\\VID_046D&PID_C31D\\6&1", 0x174C, 0x3074));
+        var mouse = TestModules.Loaded(new G604Module());
+        var headset = TestModules.Loaded(new VoidProModule());
+        var keyboard = TestModules.Loaded(new DeviceHub.Modules.StandardKeyboard.StandardKeyboardModule());
+        Assert.Equal("Logitech G604", DeviceNaming.Official(mouse, "Logitech", "USB Receiver", "USB Receiver", 0x046D));
+        Assert.Equal("Corsair headset", DeviceNaming.Official(headset, "Corsair", "Hid Interface", "", 0x1B1C));
+        Assert.Equal("Corsair headset", DeviceNaming.Official(headset, "Corsair", "Hid Interface", "", 0x1B1C));
+        Assert.Equal("Corsair VOID ELITE Wireless", DeviceNaming.Official(headset, "Corsair", "Hid Interface", "", 0x1B1C, 0x0A51));
+        Assert.Equal("Corsair HS80 RGB Wireless", DeviceNaming.Official(headset, "Corsair", "Hid Interface", "", 0x1B1C, 0x0A6B));
+        Assert.Equal("Corsair HS80 RGB Wireless", DeviceNaming.Official(headset, "Corsair", "HS80 RGB Wireless", "", 0x1B1C));
+        Assert.Equal("Logitech K200", DeviceNaming.Official(keyboard, "Logitech", "K200", "", 0x046D));
+        Assert.Equal("Logitech K200", DeviceNaming.Official(keyboard, "Logitech", "USB Keyboard", "", 0x046D, 0x031D));
+        Assert.Equal("Logitech K200", DeviceNaming.Official(keyboard, "ASMedia", "USB Keyboard", "ASM107x HID\\VID_046D&PID_C31D\\6&1", 0x174C, 0x3074));
         Assert.True(DeviceNaming.IsBusNoise("ASM107x"));
         Assert.True(DeviceNaming.IsPlaceholder("ASM107x", "USB Keyboard", "ASM107x"));
         Assert.Equal("Port 4, Hub 1", DeviceNaming.FormatPort("Port_#0004.Hub_#0001"));
@@ -1611,14 +1626,15 @@ public class DeviceModuleTests
     [Fact]
     public void CorsairUsbCableFoldsIntoTheWirelessHeadset()
     {
-        Assert.True(CorsairAudio.IsCableInterface(0x0A50));
-        Assert.False(CorsairAudio.IsCableInterface(0x0A51));
-        Assert.Equal("void-elite", CorsairAudio.Family(0x1B1C, 0x0A50, "CORSAIR VOID ELITE Wireless Gaming Headset"));
-        Assert.Equal("void-elite", CorsairAudio.Family(0x1B1C, 0x0A51, "Corsair VOID ELITE Wireless"));
+        var headset = TestModules.Loaded(new VoidProModule());
+        Assert.True(headset.IsCable(0x0A50));
+        Assert.False(headset.IsCable(0x0A51));
+        Assert.Equal("void-elite", headset.Family(0x1B1C, 0x0A50, "CORSAIR VOID ELITE Wireless Gaming Headset"));
+        Assert.Equal("void-elite", headset.Family(0x1B1C, 0x0A51, "Corsair VOID ELITE Wireless"));
         var wireless = new DeviceRecord
         {
             InstanceId = "1B1C0A51dongle",
-            ModuleId = CorsairAudio.ModuleId,
+            ModuleId = headset.ModuleId,
             VendorId = 0x1B1C,
             ProductId = 0x0A51,
             Product = "Corsair VOID ELITE Wireless",
@@ -1627,17 +1643,16 @@ public class DeviceModuleTests
         var cable = new DeviceRecord
         {
             InstanceId = "1B1C0A50cable",
-            ModuleId = CorsairAudio.ModuleId,
+            ModuleId = headset.ModuleId,
             VendorId = 0x1B1C,
             ProductId = 0x0A50,
             Product = "CORSAIR VOID ELITE Wireless Gaming Headset HID\\VID_1B1C&PID_0A50",
             Nickname = "CORSAIR VOID ELITE Wireless Gaming Headset HID\\VID_1B1C&PID_0A50",
         };
-        Assert.True(CorsairAudio.SameFamily(wireless, cable));
-        Assert.True(CorsairAudio.IsHiddenCableRecord(cable, [wireless, cable]));
-        Assert.False(CorsairAudio.IsHiddenCableRecord(wireless, [wireless, cable]));
-        Assert.Equal("Corsair VOID ELITE Wireless", DeviceNaming.KnownModel(0x1B1C, 0x0A50));
-        Assert.True(CorsairAudio.IsHeadset(0x1B1C, 0x0A50, cable.Product));
+        Assert.True(headset.SameFamily(wireless, cable));
+        Assert.True(headset.IsHiddenCableRecord(cable, [wireless, cable]));
+        Assert.False(headset.IsHiddenCableRecord(wireless, [wireless, cable]));
+        Assert.Equal("Corsair VOID ELITE Wireless", headset.OfficialName(0x1B1C, 0x0A50));
     }
 
     [Fact]
@@ -1656,10 +1671,10 @@ public class DeviceModuleTests
             Capabilities = new VoidProModule().Capabilities,
         };
         Assert.True(headset.IsHeadset());
-        Assert.Equal(CorsairAudio.IsCableInterface(0x0A50), headset.IsCable(0x0A50));
+        Assert.True(headset.IsCable(0x0A50));
         Assert.False(headset.IsCable(0x0A51));
-        Assert.Equal(CorsairAudio.Family(0x1B1C, 0x0A51, "Corsair VOID ELITE Wireless"), headset.Family(0x1B1C, 0x0A51, "Corsair VOID ELITE Wireless"));
-        Assert.Equal(CorsairAudio.LinkName(177), headset.Caps().LinkCodes["177"]);
+        Assert.Equal("void-elite", headset.Family(0x1B1C, 0x0A51, "Corsair VOID ELITE Wireless"));
+        Assert.Equal(VoidReports.LinkName(177), headset.Caps().LinkCodes["177"]);
         Assert.True(headset.Caps().BoomMute);
         Assert.True(headset.Caps().SoftwareLamps);
         Assert.True(headset.AnimatedLight("rainbow"));
@@ -1713,11 +1728,12 @@ public class DeviceModuleTests
         Assert.Contains(system.Catalog.Pages, page => page.Id == "disks" && page.Fields.Any(field => field.Kind == "smart-table"));
         Assert.True(ModulePathPolicy.IsExclusiveDeviceModule("DeviceHub.Modules.System.dll"));
         Assert.True(SystemSession.IsAllowed("system.get"));
-        Assert.True(SystemSession.IsAllowed("gpu.fan.set"));
-        Assert.True(SystemSession.IsAllowed("script.run"));
-        Assert.True(HostService.IsAllowed("caps"));
+        Assert.False(SystemSession.IsAllowed("gpu.fan.set"));
+        Assert.False(SystemSession.IsAllowed("script.run"));
+        Assert.False(SystemSession.IsAllowed("file.write"));
+        Assert.True(SystemSession.IsAllowed("caps"));
         Assert.False(SystemSession.IsAllowed("cooler.set"));
-        Assert.False(HostService.IsAllowed("cmd.exe"));
+        Assert.False(SystemSession.IsAllowed("cmd.exe"));
 
         var monitor = new AsusMonitorModule();
         Assert.Equal("monitor", monitor.Capabilities.Role);
@@ -1847,26 +1863,24 @@ public class DeviceModuleTests
         Assert.Equal(whole, rows[1].GetProperty("CapabilityString").GetString());
         Assert.Equal("(prot(monitor)vcp(02 10)mswhql(1))", rows[2].GetProperty("CapabilityString").GetString());
 
-        var disabled = new DeviceRecord { Manufacturer = "Corsair", Enabled = false, InstanceId = "void" };
-        var enabled = new DeviceRecord { Manufacturer = "Corsair", Enabled = true, InstanceId = "void" };
-        Assert.False(ManufacturerWatch.ManufacturerIsRelevant("Corsair", [disabled], new HashSet<string> { "void" }));
-        Assert.True(ManufacturerWatch.ManufacturerIsRelevant("Corsair", [enabled], new HashSet<string>()));
+        var disabled = new DeviceRecord { ModuleId = "corsair.void-pro", Enabled = false, InstanceId = "void" };
+        var enabled = new DeviceRecord { ModuleId = "corsair.void-pro", Enabled = true, InstanceId = "void" };
+        RunningImage[] icue = [new("iCUE.exe", 1)];
+        Assert.Empty(ManufacturerWatch.EvaluateScoped(icue, [disabled], WatchTests.Programs));
+        Assert.Single(ManufacturerWatch.EvaluateScoped(icue, [enabled], WatchTests.Programs));
     }
 
     [Fact]
     public void CorsairHeadsetOptionsMatchOtherCorsairDevices()
     {
-        Assert.True(CorsairAudio.IsHeadset(0x1B1C, 0x0A6B, "CORSAIR HS80 RGB Wireless Gaming Receiver"));
-        Assert.True(CorsairAudio.IsHeadset(0x1B1C, 0x0A38, "HS70"));
-        Assert.True(CorsairAudio.MatchesName("Speakers (CORSAIR HS80 RGB Wireless)"));
-        Assert.False(CorsairAudio.IsHeadset(0x046D, 0x4085, "G604"));
+        var names = AudioNames.Of(TestModules.Loaded(new VoidProModule()));
         var voidElite = new AudioEndpoint("void", "Headphones (Corsair VOID ELITE Wireless)", "playback");
         var hs80 = new AudioEndpoint("hs80", "Speakers (CORSAIR HS80 RGB Wireless)", "playback");
         var speakers = new AudioEndpoint("desk", "Speakers (Realtek)", "playback");
-        Assert.Equal("hs80", CorsairAudio.Pick([voidElite, hs80, speakers], "HS80 RGB Wireless")?.Id);
-        Assert.Equal("void", CorsairAudio.Pick([voidElite, hs80, speakers], "VOID ELITE")?.Id);
-        Assert.Equal("desk", AudioRouting.Resolve([voidElite, hs80, speakers], "desk")?.Id);
-        Assert.Equal("desk", AudioRouting.Best([voidElite, hs80, speakers], "Realtek")?.Id);
+        Assert.Equal("hs80", AudioRouting.Best([voidElite, hs80, speakers], names, "HS80 RGB Wireless")?.Id);
+        Assert.Equal("void", AudioRouting.Best([voidElite, hs80, speakers], names, "VOID ELITE")?.Id);
+        Assert.Equal("desk", AudioRouting.Resolve([voidElite, hs80, speakers], "desk", names)?.Id);
+        Assert.Equal("desk", AudioRouting.Best([voidElite, hs80, speakers], names, "Realtek")?.Id);
         Assert.Equal(3, MicCheck.DelaySeconds);
         var module = new VoidProModule();
         Assert.Contains(module.MatchRules, rule => rule.ProductIds.Contains(0x0A6B));
@@ -1903,7 +1917,8 @@ public class DeviceModuleTests
             Collections = [new HidCollectionInfo { UsagePage = 0x0001, Usage = 0x0006 }],
         };
         Assert.DoesNotContain(module.MatchRules, rule => ModuleDiscovery.RuleMatches(rule, virtualHid));
-        Assert.True(DeviceNaming.IsVendorVirtualHid(0x046D, 0xC232, virtualHid.Product));
+        Assert.True(TestModules.Loaded(module).IsVirtual(virtualHid));
+        Assert.Null(ModuleDiscovery.Match([TestModules.Loaded(module)], virtualHid));
     }
 
     [Fact]
@@ -1912,7 +1927,7 @@ public class DeviceModuleTests
         byte[] request = [0x11, 0x01, 0x0B, 0x28, 0x01, 0, 0, 0];
         byte[] rateOk = [0x11, 0x01, 0x0B, 0x28, 0x01, 0, 0, 0];
         byte[] battery = [0x11, 0x01, 0x09, 0x08, 0x50, 0, 0, 0];
-        byte[] error = [0x11, 0x01, 0x8F, 0x0B, 0x20, 0x01, 0, 0];
+        byte[] error = [0x11, 0x01, 0x8F, 0x0B, 0x28, 0x01, 0, 0];
         Assert.True(VendorHidSession.IsHidppReply(request, rateOk));
         Assert.False(VendorHidSession.IsHidppReply(request, battery));
         Assert.True(VendorHidSession.IsHidppReply(request, error));
@@ -2162,7 +2177,8 @@ public class CoolingModuleTests
         Assert.Equal(ClcFacts.FanMin, packet[8]);
         Assert.Equal(40, packet[9]);
         Assert.Equal(50, packet[10]);
-        Assert.Equal(50, packet[13]);
+        Assert.Equal(60, packet[7]);
+        Assert.Equal(100, packet[13]);
         var temps = packet[2..8];
         for (var i = 1; i < temps.Length; i++)
             Assert.True(temps[i] > temps[i - 1], "fan profile temperatures must increase");
@@ -2227,7 +2243,7 @@ public class CoolingModuleTests
         var flat = EvgaClcModule.CoolingPackets(JsonDocument.Parse("""{"fanMode":"static","fanDuty":40,"fanCurve":[[30,20],[70,100]]}""").RootElement);
         var curve = EvgaClcModule.CoolingPackets(JsonDocument.Parse("""{"fanMode":"curve","fanDuty":40,"fanCurve":[[30,20],[40,25],[50,40],[55,55],[60,75],[70,100]]}""").RootElement);
         var fan = Assert.Single(flat, packet => packet.Length > 1 && packet[0] == AsetekProtocol.FanProfile);
-        Assert.All(fan[8..], duty => Assert.Equal(40, duty));
+        Assert.All(fan[8..13], duty => Assert.Equal(40, duty));
         var profile = Assert.Single(curve, packet => packet.Length > 1 && packet[0] == AsetekProtocol.FanProfile);
         Assert.Equal(20, profile[8]);
         Assert.Equal(100, profile[13]);
@@ -2249,6 +2265,9 @@ public class CoolingModuleTests
         Assert.Contains("not allowed", denied.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static string GpuAt(int temp) =>
+        JsonSerializer.Serialize(new { SawTelemetry = true, TempC = temp, TempMs = Environment.TickCount64 });
+
     [Fact]
     public void GpuApplyWritesSharedFanDutyAndKeepsClocksLocked()
     {
@@ -2262,7 +2281,7 @@ public class CoolingModuleTests
         {
             Identity = new DeviceIdentity { Product = "ASUS TUF Gaming GeForce RTX 5080" },
             ProfileJson = """{"settings":{"gpuFanMode":"static","gpuFanDuty":10}}""",
-            OpaqueState = """{"SawTelemetry":true,"TempC":45}""",
+            OpaqueState = GpuAt(45),
         });
         Assert.False(live.Failed);
         var request = Assert.Single(live.Requests);
@@ -2277,16 +2296,16 @@ public class CoolingModuleTests
         {
             Identity = new DeviceIdentity { Product = "ASUS TUF Gaming GeForce RTX 5080" },
             ProfileJson = """{"settings":{"gpuZeroDb":true,"gpuFanMode":"static","gpuFanDuty":40}}""",
-            OpaqueState = """{"SawTelemetry":true,"TempC":45}""",
+            OpaqueState = GpuAt(45),
         });
         Assert.False(silent.Failed);
-        Assert.Contains("\"levels\":[0,0]", System.Text.Encoding.UTF8.GetString(Assert.Single(silent.Requests).Buffer), StringComparison.Ordinal);
+        Assert.Contains("\"auto\":true", System.Text.Encoding.UTF8.GetString(Assert.Single(silent.Requests).Buffer), StringComparison.Ordinal);
 
         var trip = module.Apply(new ModuleContext
         {
             Identity = new DeviceIdentity { Product = "ASUS TUF Gaming GeForce RTX 5080" },
             ProfileJson = """{"settings":{"gpuZeroDb":true,"gpuFanMode":"static","gpuFanDuty":40}}""",
-            OpaqueState = """{"SawTelemetry":true,"TempC":71}""",
+            OpaqueState = GpuAt(71),
         });
         Assert.Contains("30", System.Text.Encoding.UTF8.GetString(Assert.Single(trip.Requests).Buffer), StringComparison.Ordinal);
     }
@@ -2326,7 +2345,8 @@ public class CoolingModuleTests
         {
             Identity = new DeviceIdentity { Product = "NVIDIA GeForce RTX 5080" },
         });
-        Assert.Equal(8, gpu.Requests.Count);
+        Assert.Equal(9, gpu.Requests.Count);
+        Assert.Contains(gpu.Requests, request => request.HostCall == "light.get");
         Assert.Contains(gpu.Requests, request => request.HostCall == "vbios.get");
         Assert.Contains(gpu.Requests, request => request.HostCall == "driver.get");
         Assert.All(gpu.Requests, request =>
@@ -2433,27 +2453,9 @@ public class CoolingModuleTests
     }
 
     [Fact]
-    public void NvapiClientFanSetAppliesSharedDuty()
+    public void ModulesFindLocalClcAnd5080()
     {
-        var session = new NvapiSession("5080");
-        Assert.True(session.TryOpen(), session.OpenError);
-        var set = session.Transact(new ProtocolRequest
-        {
-            Kind = ReportKind.Nvapi,
-            HostCall = "cooler.set",
-            Buffer = System.Text.Encoding.UTF8.GetBytes("""{"auto":false,"levels":[40,40]}"""),
-        });
-        if (!set.Ok)
-            Assert.Contains("137", set.Message, StringComparison.Ordinal);
-        else
-            Assert.Contains("applied", System.Text.Encoding.UTF8.GetString(set.Response), StringComparison.OrdinalIgnoreCase);
-        session.Dispose();
-    }
-
-    [Fact]
-    public void TransportEnumeratorFindsLocalClcAnd5080()
-    {
-        var devices = TransportEnumerator.Enumerate();
+        var devices = new ClcDriver().Find().Concat(new GpuDriver().Find()).ToList();
         Assert.Contains(devices, item => item.VendorId == 0x2433 && item.ProductId == 0xB200);
         Assert.Contains(devices, item => item.VendorId == 0x10DE && (item.ProductId == 0x2C02 || item.Product.Contains("5080", StringComparison.OrdinalIgnoreCase)));
         Assert.Single(devices, item =>

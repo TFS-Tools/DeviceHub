@@ -5,20 +5,12 @@ namespace DeviceHub.Modules.VoidPro;
 
 public sealed class VoidProModule : IDeviceModule
 {
-    private static readonly int[] ProductIds =
-    [
-        0x0A14, 0x0A16, 0x0A17, 0x0A18, 0x0A1A, 0x0A1D, 0x0A1E, 0x0A1F,
-        0x0A2B, 0x0A38, 0x0A4F, 0x0A50, 0x0A51, 0x0A52, 0x0A55, 0x0A56, 0x0A75,
-        0x0A3D, 0x0A3E, 0x0A40, 0x0A42, 0x0A64, 0x0A69, 0x0A6B,
-        0x1B1C, 0x1B23, 0x1B27, 0x1B29, 0x1B2A,
-    ];
-
     public string ModuleId => "corsair.void-pro";
     public string DisplayName => "Corsair headset";
     public string Manufacturer => "Corsair";
     public IReadOnlyList<DeviceMatchRule> MatchRules { get; } =
     [
-        new() { VendorId = 0x1B1C, ProductIds = ProductIds, Priority = 80, RequireVendorCollection = true },
+        new() { VendorId = 0x1B1C, ProductIds = VoidFacts.ProductIds, Priority = 80, RequireVendorCollection = true },
         new() { VendorId = 0x1B1C, ProductNameContains = "VOID", Priority = 40, RequireVendorCollection = true },
         new() { VendorId = 0x1B1C, ProductNameContains = "HS80", Priority = 40, RequireVendorCollection = true },
         new() { VendorId = 0x1B1C, ProductNameContains = "HS70", Priority = 40, RequireVendorCollection = true },
@@ -375,6 +367,17 @@ public sealed class VoidProModule : IDeviceModule
 
 public static class VoidReports
 {
+    public static string LinkName(byte code) => code switch
+    {
+        16 => "wired",
+        38 => "starting",
+        49 => "lost",
+        51 => "searching",
+        52 => "disconnected",
+        177 or 179 => "connected",
+        _ => "code " + code,
+    };
+
     public static void Apply(byte[] report, DeviceSnapshot snapshot, VoidState state)
     {
         if (report.Length < 5 || report[0] != 0x64)
@@ -384,16 +387,7 @@ public static class VoidReports
             state.LastPercent = capacity;
         if (state.LastPercent > 0)
             snapshot.Values["batteryLast"] = state.LastPercent.ToString();
-        var link = report[3] switch
-        {
-            16 => "wired",
-            38 => "starting",
-            49 => "lost",
-            51 => "searching",
-            52 => "disconnected",
-            177 or 179 => "connected",
-            _ => "code " + report[3],
-        };
+        var link = LinkName(report[3]);
         var status = report[4] switch
         {
             0 => "unavailable",

@@ -110,9 +110,10 @@ public sealed partial class HubRuntime
     private async Task<ApplyResult> RunQueued(LiveDevice device, QueuedApply entry)
     {
         await Task.Yield();
-        var path = device.Hardware.Collections.FirstOrDefault()?.DevicePath ?? "";
+        var driver = ModuleParts.Driver(device.Module);
+        var hardware = device.Hardware;
         var lane = _lanes.GetOrAdd(device.Record.InstanceId, _ => new SemaphoreSlim(1, 1));
-        MonitorInventory.NoteWriteWaiting(path, 1);
+        driver?.WriteWaiting(hardware, 1);
         ApplyResult result;
         try
         {
@@ -142,7 +143,7 @@ public sealed partial class HubRuntime
         }
         finally
         {
-            MonitorInventory.NoteWriteWaiting(path, -1);
+            driver?.WriteWaiting(hardware, -1);
         }
 
         entry.Error = result.Failed ? result.Text : null;

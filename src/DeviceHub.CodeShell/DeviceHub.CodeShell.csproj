@@ -10,6 +10,7 @@
     <RootNamespace>DeviceHub.CodeShell</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
     <ProjectReference Include="..\DeviceHub.ModuleSdk\DeviceHub.ModuleSdk.csproj" />
   </ItemGroup>
 </Project>

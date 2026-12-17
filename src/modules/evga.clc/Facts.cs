@@ -15,6 +15,8 @@ public static class ClcFacts
     public static ModuleCapabilities Capabilities() => new()
     {
         Role = "cooler",
+        Helper = HelperUse.Always, // reads the CPU temperature for the fan curve
+        OnTrial = true,
         Transport = "usbxpress",
         NeedsVendorSession = true,
         InterpretsReports = true,

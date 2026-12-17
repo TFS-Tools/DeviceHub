@@ -105,6 +105,10 @@ public static class G604Controls
         return (report[4] << 8) | report[5];
     }
 
+    // 0x1D4B event 0 (software id 0): the mouse was switched on or is back in reach.
+    public static bool IsReconnect(byte[] report, int featureIndex) =>
+        report.Length > 4 && report[0] == 0x11 && report[2] == featureIndex && report[3] == 0x00;
+
     public static bool IsSpy(byte[] report, byte featureIndex) =>
         report.Length > 5 && report[0] == 0x11 && report[2] == featureIndex && (report[3] & 0xF0) == 0;
 }

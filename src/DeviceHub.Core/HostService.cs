@@ -9,26 +9,17 @@ public static class HostService
     public const string ProcessName = "DeviceHub.SystemHost";
     public const string MutexName = @"Global\DeviceHub.SystemHost";
 
-    public static readonly string[] Calls =
-    [
-        "ping", "caps", "system.get", "system.cpu", "system.memory", "system.board", "system.os", "system.disks", "cpu.temp", "gpu.fan.set", "script.run", "file.write", "codeshell.start",
-    ];
-
     public static string Folder { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "DeviceHub");
 
-    public static string Inbox => Path.Combine(Folder, "host-in");
-    public static string Outbox => Path.Combine(Folder, "host-out");
-    public static string StatusPath => Path.Combine(Folder, "host-status.json");
-    public static string InventoryPath => Path.Combine(Folder, "system-inventory.json");
-    public static string CpuPath => Path.Combine(Folder, "cpu-package.txt");
-
-    private static bool _started;
-
-    public static bool IsAllowed(string? call) =>
-        !string.IsNullOrWhiteSpace(call)
-        && Calls.Contains(call.Trim(), StringComparer.OrdinalIgnoreCase);
+    // Every start asks the user for permission, so a helper that keeps dying is not
+    // started again and again.
+    private const int MaxStarts = 3;
+    private const int StartPauseMs = 60_000;
+    private static readonly object StartGate = new();
+    private static int _starts;
+    private static long _nextStart;
 
     public static void EnsureRunning()
     {
@@ -36,13 +27,19 @@ public static class HostService
             return;
         var name = Process.GetCurrentProcess().ProcessName;
         if (name.Equals(ProcessName, StringComparison.OrdinalIgnoreCase)
-            || name.Equals("DeviceHub.ModuleHost", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("DeviceHub.UsbXpressHost", StringComparison.OrdinalIgnoreCase))
+            || name.Equals("DeviceHub.ModuleHost", StringComparison.OrdinalIgnoreCase))
             return;
         var exe = ResolveExe();
-        if (exe is null || _started)
+        if (exe is null)
             return;
-        _started = true;
+        lock (StartGate)
+        {
+            if (_starts >= MaxStarts || Environment.TickCount64 < _nextStart)
+                return;
+            _starts++;
+            _nextStart = Environment.TickCount64 + StartPauseMs;
+        }
+
         try
         {
             Directory.CreateDirectory(Folder);
@@ -53,78 +50,71 @@ public static class HostService
                 WindowStyle = ProcessWindowStyle.Hidden,
                 WorkingDirectory = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory,
             });
+            Serilog.Log.Information("Elevated SystemHost started (attempt {Attempt})", _starts);
         }
         catch (Exception ex)
         {
-            Serilog.Log.Debug(ex, "Elevated SystemHost was not started");
+            if (ex is System.ComponentModel.Win32Exception { NativeErrorCode: 1223 })
+                _starts = MaxStarts;
+            Serilog.Log.Warning(ex, "Elevated SystemHost was not started");
         }
+    }
+
+    // When the helper last did something.
+    public static long LastUse => Interlocked.Read(ref _lastUse);
+    private static long _lastUse;
+
+    // It refuses while it watches the graphics card's fans.
+    public static void Stop()
+    {
+        if (Send(Merge(0, "stop", null), 300, 1000) is not { Ok: true })
+            return;
+        lock (StartGate)
+            (_starts, _nextStart) = (0, 0);
+        Serilog.Log.Information("No module needs the elevated helper. It was stopped.");
     }
 
     public static bool IsAlive()
     {
-        try
-        {
-            if (Process.GetProcessesByName(ProcessName).Length > 0)
-                return true;
-            if (!File.Exists(StatusPath))
-                return false;
-            using var doc = JsonDocument.Parse(File.ReadAllText(StatusPath));
-            return doc.RootElement.TryGetProperty("updatedUtc", out var stamp)
-                && stamp.TryGetInt64(out var unix)
-                && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - unix < 4000;
-        }
-        catch
-        {
-            return false;
-        }
+        var found = Process.GetProcessesByName(ProcessName);
+        foreach (var process in found)
+            process.Dispose();
+        return found.Length > 0;
     }
 
     public static string ReadInventoryJson()
     {
         EnsureRunning();
-        if (TryPipe(Merge(0, "system.get", null), 2000) is { Ok: true, Body: { Length: > 0 } body })
-            return body;
-        try
-        {
-            if (File.Exists(InventoryPath))
-                return File.ReadAllText(InventoryPath);
-        }
-        catch
-        {
-        }
-
-        return "{}";
+        return TryPipe(Merge(0, "system.get", null), 2000) is { Ok: true, Body: { Length: > 0 } body } ? body : "{}";
     }
 
     // "celsius unixMs" from the host, or null when no host answers.
-    public static string? ReadCpuText()
-    {
-        if (TryPipe(Merge(0, "cpu.temp", null), 1000) is { Ok: true } reply)
-            return reply.Body;
-        try
-        {
-            return File.Exists(CpuPath) ? File.ReadAllText(CpuPath) : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    public static string? ReadCpuText() =>
+        TryPipe(Merge(0, "cpu.temp", null), 1000) is { Ok: true } reply ? reply.Body : null;
 
-    public const string PipeName = "DeviceHub.SystemHost";
+    public static string PipeName { get; internal set; } = "DeviceHub.SystemHost";
     private static long _pipeMissingUntil;
 
-    // Current hosts answer on a named pipe. While none is listening (an older
-    // host build, or none started yet) callers fall back for a few seconds
-    // without waiting on the pipe again.
+    // For readings and the wheel, which come again in a moment: while no host is
+    // listening they give up at once instead of waiting on the pipe every time.
     private static HostReply? TryPipe(string payload, int replyTimeoutMs)
     {
         if (Environment.TickCount64 < Interlocked.Read(ref _pipeMissingUntil))
             return null;
+        var reply = Send(payload, 300, replyTimeoutMs);
+        if (reply is null)
+            Interlocked.Exchange(ref _pipeMissingUntil, Environment.TickCount64 + 1000);
+        return reply;
+    }
+
+    // Null when no host took the connection in time.
+    private static HostReply? Send(string payload, int connectMs, int replyTimeoutMs)
+    {
         try
         {
             using var client = new System.IO.Pipes.NamedPipeClientStream(".", PipeName, System.IO.Pipes.PipeDirection.InOut);
-            client.Connect(300);
+            client.Connect(connectMs);
+            Interlocked.Exchange(ref _lastUse, Environment.TickCount64);
             client.Write(Encoding.UTF8.GetBytes(payload + "\n"));
             client.Flush();
             using var reader = new StreamReader(client, Encoding.UTF8);
@@ -135,7 +125,6 @@ public static class HostService
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
         {
-            Interlocked.Exchange(ref _pipeMissingUntil, Environment.TickCount64 + 10000);
             return null;
         }
     }
@@ -145,15 +134,7 @@ public static class HostService
     public static bool TrySendWheel(int delta, bool horizontal) =>
         TryPipe(Merge(0, "input.wheel", new { delta, horizontal }), 500) is { Ok: true };
 
-    public static bool TryFanSet(bool auto, int duty, out string error) =>
-        TryFanSet(auto, duty, 0, null, out error);
-
-    public static bool TryFanSet(bool auto, int duty, int index, string? name, out string error)
-    {
-        var reply = Invoke("gpu.fan.set", new { auto, duty, index, name });
-        error = reply.Error ?? "";
-        return reply.Ok;
-    }
+    public static bool TryCall(string call, object? args) => TryPipe(Merge(0, call, args), 1000) is { Ok: true };
 
     public static bool TryRunScript(string name, string? id, out string error)
     {
@@ -173,53 +154,8 @@ public static class HostService
     {
         EnsureRunning();
         var seq = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (TryPipe(Merge(seq, call, args), 35000) is { } piped)
-            return piped;
-        try
-        {
-            Directory.CreateDirectory(Inbox);
-            Directory.CreateDirectory(Outbox);
-            var payload = Merge(seq, call, args);
-            var request = Path.Combine(Inbox, seq + ".json");
-            var reply = Path.Combine(Outbox, seq + ".json");
-            File.WriteAllText(request, payload);
-            var deadline = DateTime.UtcNow.AddSeconds(8);
-            while (DateTime.UtcNow < deadline)
-            {
-                if (File.Exists(reply))
-                {
-                    var text = File.ReadAllText(reply);
-                    try { File.Delete(reply); } catch { }
-                    return JsonSerializer.Deserialize<HostReply>(text) ?? new HostReply { Seq = seq, Error = "Empty host reply." };
-                }
-
-                Thread.Sleep(40);
-            }
-
-            return new HostReply { Seq = seq, Error = "SystemHost did not answer " + call + "." };
-        }
-        catch (Exception ex)
-        {
-            return new HostReply { Seq = seq, Error = ex.Message };
-        }
-    }
-
-    public static (bool Ok, byte[] Response, string? Message) Execute(string? call, byte[]? buffer)
-    {
-        if (!IsAllowed(call))
-            return (false, [], "Host call '" + call + "' is not allowed.");
-        if (call!.Equals("system.get", StringComparison.OrdinalIgnoreCase))
-            return (true, Encoding.UTF8.GetBytes(ReadInventoryJson()), null);
-        object? args = null;
-        if (buffer is { Length: > 0 })
-        {
-            try { args = JsonSerializer.Deserialize<JsonElement>(buffer); }
-            catch { args = new { text = Encoding.UTF8.GetString(buffer) }; }
-        }
-
-        var reply = Invoke(call, args);
-        var body = string.IsNullOrWhiteSpace(reply.Body) ? reply.Error ?? "" : reply.Body;
-        return (reply.Ok, Encoding.UTF8.GetBytes(body), reply.Error);
+        return Send(Merge(seq, call, args), 3000, 35000)
+            ?? new HostReply { Seq = seq, Error = "SystemHost is not running." };
     }
 
     private static string Merge(long seq, string call, object? args)

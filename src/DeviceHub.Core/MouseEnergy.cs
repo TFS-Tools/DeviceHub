@@ -35,7 +35,7 @@ public static class MouseEnergy
     {
         if (profile?.Settings.TryGetValue("reportRateMs", out var stored) != true || !stored.TryGetInt32(out var number))
             return 0;
-        return ManufacturerImport.NormalizeReportRateMs(number);
+        return ReportRate.NormalizeMs(number);
     }
 
     public static int DesktopFallbackMs(ProfileDocument? profile)

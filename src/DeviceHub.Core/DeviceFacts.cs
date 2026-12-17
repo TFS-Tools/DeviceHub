@@ -5,30 +5,38 @@ namespace DeviceHub.Core;
 
 public static class DeviceNaming
 {
-    public static string Official(string moduleDisplayName, string manufacturer, string product, string busName, int vendorId, int productId = 0)
+    // The name a person would use: the known model, else what the device says, else the module's name.
+    public static string Official(LoadedModule module, string manufacturer, string product, string busName, int vendorId, int productId = 0)
     {
-        var known = KnownModel(vendorId, productId) ?? KnownFromHardwareText(product, busName);
-        if (known is not null)
+        if ((module.OfficialName(vendorId, productId) ?? KnownFromText(module, product, busName)) is { } known)
             return known;
-        if (vendorId == CorsairAudio.VendorId)
-        {
-            var corsair = FirstSpecific(busName, product);
-            if (!string.IsNullOrWhiteSpace(corsair))
-                return corsair.StartsWith("Corsair", StringComparison.OrdinalIgnoreCase) ? corsair : "Corsair " + corsair;
-        }
-        if (!IsGeneric(moduleDisplayName))
-            return moduleDisplayName.Trim();
-
-        if (LooksLikeK200(product, busName, moduleDisplayName) || (vendorId == 0x046D && IsK200Product(productId)))
-            return "Logitech K200";
-
-        var maker = CleanMaker(manufacturer, vendorId);
+        if (module.Caps().ReportsModel && FirstSpecific(busName, product) is { Length: > 0 } reported)
+            return reported.StartsWith(module.Manufacturer, StringComparison.OrdinalIgnoreCase) ? reported : module.Manufacturer + " " + reported;
+        var maker = module.Caps().KnownProducts.FirstOrDefault(item => item.VendorId == vendorId)?.Manufacturer
+            ?? (IsGeneric(manufacturer) ? "" : manufacturer.Trim());
         var model = FirstSpecific(product, busName);
-        if (string.IsNullOrWhiteSpace(model) || IsBusNoise(model))
-            return string.IsNullOrWhiteSpace(maker) || maker == "Unknown" ? "Keyboard" : maker + " keyboard";
-        if (model.StartsWith(maker, StringComparison.OrdinalIgnoreCase))
-            return model;
-        return maker + " " + model;
+        if (!IsGeneric(module.DisplayName) && (model.Length == 0 || !module.Caps().OldNames.Contains(module.DisplayName)))
+            return module.DisplayName.Trim();
+        if (model.Length == 0)
+            return maker.Length == 0 ? "Keyboard" : maker + " keyboard";
+        return maker.Length == 0 || model.StartsWith(maker, StringComparison.OrdinalIgnoreCase) ? model : maker + " " + model;
+    }
+
+    // Some adapters hide the device behind their own ids. Its real ids are then in the text.
+    private static string? KnownFromText(LoadedModule module, params string?[] texts)
+    {
+        foreach (var text in texts.Where(item => !string.IsNullOrWhiteSpace(item)))
+        {
+            if (module.NamedModel(text) is { } named)
+                return named;
+            foreach (Match match in Regex.Matches(text!, @"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})"))
+            {
+                if (module.OfficialName(Convert.ToInt32(match.Groups[1].Value, 16), Convert.ToInt32(match.Groups[2].Value, 16)) is { } known)
+                    return known;
+            }
+        }
+
+        return null;
     }
 
     public static bool IsPlaceholder(string? nickname, string product, string busName)
@@ -49,8 +57,6 @@ public static class DeviceNaming
             return true;
         var text = name.Trim();
         return text.Equals("USB Receiver", StringComparison.OrdinalIgnoreCase)
-            || text.Equals("ASUS TUF GPU", StringComparison.OrdinalIgnoreCase)
-            || text.Equals("ASUS display", StringComparison.OrdinalIgnoreCase)
             || text.Equals("Standard keyboard", StringComparison.OrdinalIgnoreCase)
             || text.Equals("Hid Interface", StringComparison.OrdinalIgnoreCase)
             || text.Equals("HID Interface", StringComparison.OrdinalIgnoreCase)
@@ -79,24 +85,6 @@ public static class DeviceNaming
             || text.Equals("Keyboard", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static bool LooksLikeK200(params string?[] names) =>
-        names.Any(name => !string.IsNullOrWhiteSpace(name) && name.Contains("K200", StringComparison.OrdinalIgnoreCase));
-
-    public static bool IsK200Product(int productId) =>
-        productId is 0x031D or 0xC31C or 0xC31D or 0xC32B or 0xC328;
-
-    public static bool IsVendorVirtualHid(int vendorId, int productId, params string?[] names)
-    {
-        if (vendorId == 0x046D && productId is 0xC231 or 0xC232)
-            return true;
-        return names.Any(name =>
-            !string.IsNullOrWhiteSpace(name)
-            && (name.Contains("LGVirHid", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("LGHUBDEVICE", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("LGHUBVirtual", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("logi_joy", StringComparison.OrdinalIgnoreCase)));
-    }
-
     public static string FormatPort(string location)
     {
         if (string.IsNullOrWhiteSpace(location))
@@ -109,68 +97,6 @@ public static class DeviceNaming
         if (hub.Success)
             text += ", Hub " + int.Parse(hub.Groups[1].Value);
         return text;
-    }
-
-    public static string? KnownFromHardwareText(params string?[] texts)
-    {
-        foreach (var text in texts)
-        {
-            if (string.IsNullOrWhiteSpace(text))
-                continue;
-            if (LooksLikeK200(text))
-                return "Logitech K200";
-            if (text.Contains("5080", StringComparison.OrdinalIgnoreCase)
-                && (text.Contains("TUF", StringComparison.OrdinalIgnoreCase) || text.Contains("GeForce", StringComparison.OrdinalIgnoreCase)))
-                return "ASUS TUF RTX 5080";
-            foreach (Match match in Regex.Matches(text, @"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})"))
-            {
-                var vendor = Convert.ToInt32(match.Groups[1].Value, 16);
-                var product = Convert.ToInt32(match.Groups[2].Value, 16);
-                var known = KnownModel(vendor, product);
-                if (known is not null)
-                    return known;
-                if (vendor == 0x046D && IsK200Product(product))
-                    return "Logitech K200";
-            }
-        }
-
-        return null;
-    }
-
-    public static string? KnownModel(int vendorId, int productId) => (vendorId, productId) switch
-    {
-        (0x1B1C, 0x0A50) => "Corsair VOID ELITE Wireless",
-        (0x1B1C, 0x0A51) => "Corsair VOID ELITE Wireless",
-        (0x1B1C, 0x0A52) => "Corsair VOID ELITE Wireless",
-        (0x1B1C, 0x0A55) => "Corsair VOID ELITE Wireless",
-        (0x1B1C, 0x0A14) => "Corsair VOID RGB",
-        (0x1B1C, 0x0A16) => "Corsair VOID RGB",
-        (0x1B1C, 0x0A17) => "Corsair VOID PRO Wireless",
-        (0x1B1C, 0x0A1A) => "Corsair VOID PRO",
-        (0x1B1C, 0x0A38) => "Corsair HS70",
-        (0x1B1C, 0x0A4F) => "Corsair HS70",
-        (0x1B1C, 0x0A6B) => "Corsair HS80 RGB Wireless",
-        (0x1B1C, 0x0A75) => "Corsair VOID RGB Elite",
-        (0x046D, 0x4085) => "Logitech G604",
-        (0x046D, 0x031D) => "Logitech K200",
-        (0x046D, 0xC31C) => "Logitech K200",
-        (0x046D, 0xC31D) => "Logitech K200",
-        (0x046D, 0xC32B) => "Logitech K200",
-        (0x046D, 0xC328) => "Logitech K200",
-        (0x2433, 0xB200) => "EVGA CLC 240",
-        (0x10DE, 0x2C02) => "ASUS TUF RTX 5080",
-        _ => null,
-    };
-
-    private static string CleanMaker(string manufacturer, int vendorId)
-    {
-        if (vendorId == 0x046D)
-            return "Logitech";
-        if (vendorId == 0x1B1C)
-            return "Corsair";
-        if (!string.IsNullOrWhiteSpace(manufacturer) && !IsGeneric(manufacturer))
-            return manufacturer.Trim();
-        return "Unknown";
     }
 
     private static string FirstSpecific(params string[] names)

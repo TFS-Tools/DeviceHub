@@ -4,6 +4,43 @@ namespace DeviceHub.Modules.G604;
 
 public sealed class G604Surface : ModuleSurface
 {
+    private static string? _installedFolder;
+
+    public override IReadOnlyList<string> Pictures(string? viewId, string product) => viewId switch
+    {
+        "side" => ["g604-side.png"],
+        "top" or "front" => ["g604-top.png"],
+        _ => [.. Installed("g604.png"), "g604-top.png"],
+    };
+
+    // The picture that G HUB brought along. The folder is searched once.
+    private static IEnumerable<string> Installed(string name)
+    {
+        if (_installedFolder is null)
+        {
+            var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "LGHUB");
+            try
+            {
+                _installedFolder = Directory.Exists(root)
+                    ? Path.GetDirectoryName(Directory.EnumerateFiles(root, name, SearchOption.AllDirectories).FirstOrDefault()) ?? ""
+                    : "";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _installedFolder = "";
+            }
+        }
+
+        return _installedFolder.Length == 0 ? [] : [Path.Combine(_installedFolder, name)];
+    }
+
+    // HID++ 1.0 and 2.0 error messages.
+    public override bool Refused(byte[] response) =>
+        response.Length > 2 && response[0] is 0x10 or 0x11 or 0x12 && response[2] is 0x8F or 0xFF;
+
+    public override IEnumerable<string> Handshake(PhysicalHidDevice device, Func<HidCollectionInfo, IProtocolSession> open) =>
+        device.ProductId == 0xC539 ? G604.Handshake.Receiver(device, open) : [];
+
     public override string? ControlLabel(string controlId) => controlId switch
     {
         "left" => "Left click",

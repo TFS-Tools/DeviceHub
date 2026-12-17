@@ -11,7 +11,11 @@ namespace DeviceHub.CodeShell;
 
 internal static class Program
 {
+    // DeviceHub's signing key. The same one checks packages in the main app.
+    private static readonly byte[] SigningKey = Convert.FromBase64String("/UgfKMFNQOUVwby9hxMbK9RSLFKpDUI/Iw0WdvBrN/Y=");
+
     private static readonly ConcurrentDictionary<string, ICodeShellWorker> Workers = new(StringComparer.OrdinalIgnoreCase);
+    private static volatile bool _stop;
 
     private static int Main()
     {
@@ -41,6 +45,8 @@ internal static class Program
                 pipe.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(reply) + "\n"));
                 pipe.Flush();
                 pipe.WaitForPipeDrain();
+                if (_stop)
+                    Environment.Exit(0);
             }
             catch
             {
@@ -60,6 +66,11 @@ internal static class Program
                 return Ok("pong");
             if (call.Equals("caps", StringComparison.OrdinalIgnoreCase))
                 return Ok(JsonSerializer.Serialize(new { workers = Workers.Keys.ToArray() }));
+            if (call.Equals("stop", StringComparison.OrdinalIgnoreCase))
+            {
+                _stop = true;
+                return Ok("ok");
+            }
             if (call.Equals("load", StringComparison.OrdinalIgnoreCase))
                 return Load(root);
             if (call.Equals("call", StringComparison.OrdinalIgnoreCase))
@@ -79,9 +90,8 @@ internal static class Program
         if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(typeName))
             return new Reply { Error = "load needs path and type." };
         var full = Path.GetFullPath(path);
-        if (!File.Exists(full) || !Allowed(full))
-            return new Reply { Error = "That module is not installed." };
-        var assembly = Assembly.LoadFrom(full);
+        if (Open(full) is not { } assembly)
+            return new Reply { Error = "That module is not installed or not signed by DeviceHub." };
         var type = assembly.GetType(typeName, throwOnError: false);
         if (type is null || !typeof(ICodeShellWorker).IsAssignableFrom(type) || type.GetConstructor(Type.EmptyTypes) is null)
             return new Reply { Error = "That module has no code-shell worker." };
@@ -99,16 +109,18 @@ internal static class Program
         return Ok(worker.Handle(body));
     }
 
-    private static bool Allowed(string full)
+    private static Assembly? Open(string full)
     {
-        var roots = new[]
-        {
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "modules")),
-            Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeviceHub", "modules")),
-        };
-        return roots.Any(root => full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-            || full.StartsWith(root + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+        if (!File.Exists(full))
+            return null;
+        if (Inside(full, Path.Combine(AppContext.BaseDirectory, "modules")))
+            return Assembly.LoadFrom(full);
+        var installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeviceHub", "modules");
+        return Inside(full, installed) && PackageTrust.Read(full, SigningKey) is { } bytes ? Assembly.Load(bytes) : null;
     }
+
+    private static bool Inside(string full, string folder) =>
+        full.StartsWith(Path.GetFullPath(folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     private static Reply Ok(string body) => new() { Ok = true, Body = body };
 

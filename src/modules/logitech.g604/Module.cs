@@ -8,16 +8,19 @@ namespace DeviceHub.Modules.G604;
 // The module has exactly two mutually exclusive ways to run macros, chosen by the
 // profile "storage" setting:
 //
-//   software  -> the mouse is put in host mode (feature 0x8100 = 1), the button
+//   software  -> the mouse is put in host mode (feature 0x8100 = 2), the button
 //                listener (feature 0x8110) is started and told to divert every
 //                remappable control, and DeviceHub plays each binding on the PC.
 //                The scroll wheel is diverted the same way and replayed as wheel
 //                events. Nothing is written to the mouse's flash.
 //
 //   on Device -> the listener is stopped, the mouse is put in onboard mode
-//                (feature 0x8100 = 2) and the active profile sector is written so
-//                the mouse plays everything by itself. DeviceHub does not divert or
-//                interpret any button while onboard mode is active.
+//                (feature 0x8100 = 1) and it plays its own memory. DeviceHub does
+//                not divert or interpret any button while onboard mode is active.
+//                The same happens when DeviceHub closes or the module is turned off.
+//
+// A connection goes ping -> features -> poll. Every reconnect starts at ping, and
+// the mouse is shown in a mode only after it reported that mode itself.
 //
 // The two paths never run together. Control numbering and defaults come from the
 // installed LG G HUB depot (see G604Controls / G604Catalog).
@@ -36,12 +39,15 @@ public sealed class G604Module : IDeviceModule
 
     public IReadOnlyList<VendorProcessName> VendorProcesses { get; } =
     [
-        new() { Product = "Logitech G HUB", ImageName = "lghub.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech G HUB", ImageName = "lghub_agent.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech G HUB", ImageName = "lghub_system_tray.exe", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*updater*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*tray*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*crashpad*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*software_manager*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*sso*", Manufacturer = "Logitech", BlocksDeviceAccess = false },
+        new() { Product = "Logitech G HUB", ImageName = "lghub*", Manufacturer = "Logitech" },
         new() { Product = "Logi Options+", ImageName = "logioptionsplus.exe", Manufacturer = "Logitech" },
         new() { Product = "Logi Options+", ImageName = "logioptionsplus_agent.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech Gaming Software", ImageName = "LCore.exe", Manufacturer = "Logitech" },
+        new() { Product = "Logitech Gaming Software", ImageName = "LCore*", Manufacturer = "Logitech" },
         new() { Product = "Logitech Gaming Software", ImageName = "LGS.exe", Manufacturer = "Logitech" },
     ];
 
@@ -50,7 +56,6 @@ public sealed class G604Module : IDeviceModule
     public ModuleCapabilities Capabilities { get; } = G604Facts.Capabilities();
 
     // HID++ feature ids this module speaks.
-    private const int FeatureRoot = 0x0000;
     private const int FeatureName = 0x0005;
     private const int FeatureBattery = 0x1000;
     private const int FeatureWheel = 0x2121;
@@ -59,10 +64,31 @@ public sealed class G604Module : IDeviceModule
     private const int FeatureRate = 0x8060;
     private const int FeatureOnboard = 0x8100;
     private const int FeatureSpy = 0x8110;
+    private const int FeatureLink = 0x1D4B;
+
+    // The features this module uses, the ones that bring the mouse to life first.
+    // Each index is asked for directly; index 0 means the mouse does not have it.
+    private static readonly (string Request, int Feature)[] Wanted =
+    [
+        ("spy-index", FeatureSpy),
+        ("onboard-index", FeatureOnboard),
+        ("wheel-index", FeatureWheel),
+        ("name-index", FeatureName),
+        ("link-index", FeatureLink),
+        ("battery-index", FeatureBattery),
+        ("rate-index", FeatureRate),
+        ("dpi-index", FeatureDpi),
+        ("fw-index", FeatureDeviceInfo),
+    ];
 
     // 0x8100 profile mode values (HID++ onboard profiles, as used by Solaar/libratbag).
     private const byte ModeOnboard = 1;
     private const byte ModeHost = 2;
+
+    private const int RetryPauseMs = 30000;
+
+    // Short, so a lost reply still leaves time for a retry while DeviceHub closes.
+    private const int HandBackTimeoutMs = 600;
 
     private static string ModeName(int mode) => mode == ModeHost ? "host" : "onboard";
 
@@ -83,8 +109,8 @@ public sealed class G604Module : IDeviceModule
 
         // The host re-enters Poll with PauseRequests set only to drain the previous
         // round's responses; never schedule new work in that pass.
-        if (!context.PauseRequests && turn.Requests.Count == 0 && Schedule(state, context, turn) is { } request)
-            turn.Requests.Add(request);
+        if (!context.PauseRequests)
+            Schedule(state, context, turn);
 
         Publish(state, context, snapshot);
         turn.OpaqueState = state.Save();
@@ -105,11 +131,12 @@ public sealed class G604Module : IDeviceModule
                 snapshot.Summary = "Identify uses the device view.";
                 return Finish(state, turn);
             case "listener-stop":
-                QueueHandBack(state, turn);
-                if (state.Features.TryGetValue(FeatureWheel, out var stopWheel))
-                    turn.Requests.Add(Hidpp.Request("wheel-mode-set", state.DeviceIndex, stopWheel, 2, [0x00], "set wheel to native scrolling"));
-                state.WheelSettled = false;
-                turn.Done = true;
+                // Asked again with the replies until the mouse confirmed everything.
+                QueueHandBack(state, turn, now: true);
+                QueueNativeWheel(state, turn);
+                if (state.OnboardMode != ModeOnboard)
+                    QueueMode(state, turn, ModeOnboard, HandBackTimeoutMs);
+                turn.Done = turn.Requests.Count == 0;
                 return Finish(state, turn);
             case "mode-host":
             case "mode-onboard":
@@ -150,22 +177,22 @@ public sealed class G604Module : IDeviceModule
 
         if (context.Action is not ("dpi-shift" or "dpi-restore") && wantedDpi
             && !context.Exchanges.Any(item => item.Id is "dpi-set" or "dpi")
-            && state.Features.TryGetValue(FeatureDpi, out var dpiIndex))
+            && state.TryIndex(FeatureDpi, out var dpiIndex))
         {
             turn.Requests.Add(Hidpp.Request("dpi-set", state.DeviceIndex, dpiIndex, 3, [0x00, (byte)(dpi >> 8), (byte)(dpi & 0xFF)], "set dpi"));
             turn.Requests.Add(Hidpp.Request("dpi", state.DeviceIndex, dpiIndex, 2, [0x00], "read dpi"));
         }
 
         if (context.Action == "dpi-shift" && profile.TryGetProperty("dpiShift", out var shiftElement)
-            && shiftElement.TryGetInt32(out var shift) && state.Features.TryGetValue(FeatureDpi, out var shiftIndex))
+            && shiftElement.TryGetInt32(out var shift) && state.TryIndex(FeatureDpi, out var shiftIndex))
             turn.Requests.Add(Hidpp.Request("dpi-shift", state.DeviceIndex, shiftIndex, 3, [0x00, (byte)(shift >> 8), (byte)(shift & 0xFF)], "dpi shift"));
-        else if (context.Action == "dpi-restore" && wantedDpi && state.Features.TryGetValue(FeatureDpi, out var restoreIndex))
+        else if (context.Action == "dpi-restore" && wantedDpi && state.TryIndex(FeatureDpi, out var restoreIndex))
             turn.Requests.Add(Hidpp.Request("dpi", state.DeviceIndex, restoreIndex, 3, [0x00, (byte)(dpi >> 8), (byte)(dpi & 0xFF)], "restore dpi"));
 
         // Report rate is best effort: a reject or a missing feature never fails the
         // apply and never pauses polling.
         if (wantedRate && !onboard)
-            QueueHostRate(context, state, turn, rateMs);
+            QueueHostRate(context, state, turn, rateMs, now: true);
 
         if (!string.IsNullOrWhiteSpace(state.RateList))
             snapshot.Values["rateList"] = state.RateList;
@@ -190,7 +217,7 @@ public sealed class G604Module : IDeviceModule
             return Finish(state, turn);
         }
 
-        if (!state.Features.TryGetValue(FeatureOnboard, out var modeIndex))
+        if (!state.TryIndex(FeatureOnboard, out _))
         {
             turn.Failed = true;
             turn.Error = "The mouse has not reported onboard mode yet.";
@@ -202,9 +229,8 @@ public sealed class G604Module : IDeviceModule
         if (!context.Exchanges.Any(item => item.Id == "onboard-mode" && item.Success))
         {
             if (!host)
-                QueueHandBack(state, turn);
-            turn.Requests.Add(Hidpp.Request("onboard-mode-set", state.DeviceIndex, modeIndex, 1, [mode], host ? "set host profile mode" : "set onboard profile mode"));
-            turn.Requests.Add(Hidpp.Request("onboard-mode", state.DeviceIndex, modeIndex, 2, [], "read onboard mode"));
+                QueueHandBack(state, turn, now: true);
+            QueueMode(state, turn, mode);
             return Finish(state, turn);
         }
 
@@ -242,7 +268,7 @@ public sealed class G604Module : IDeviceModule
         }
 
         var slot = settings.TryGetProperty("onboardCopySlot", out var slotElement) && slotElement.TryGetInt32(out var slotValue) ? slotValue : 0;
-        if (!state.Features.TryGetValue(FeatureOnboard, out var feature))
+        if (!state.TryIndex(FeatureOnboard, out var feature))
         {
             turn.Failed = true;
             turn.Error = "The mouse has not reported onboard memory yet.";
@@ -290,8 +316,6 @@ public sealed class G604Module : IDeviceModule
 
         foreach (var request in OnboardRate.WriteRequests(state.DeviceIndex, feature, slot, plan.Sector))
             turn.Requests.Add(request);
-        if (state.OnboardMode == ModeOnboard && state.ActiveProfileIndex == slot)
-            turn.Requests.Add(Hidpp.Request("onboard-profile-set", state.DeviceIndex, feature, 3, [0x00, (byte)slot], "reload the active onboard profile"));
         state.MacroPending = "onboard-copy-" + slot;
         state.PendingSectorIndex = slot;
         state.PendingSectorHex = target;
@@ -301,74 +325,163 @@ public sealed class G604Module : IDeviceModule
 
     // ----- report rate (best effort) -------------------------------------------------
 
-    private static void QueueHostRate(ModuleContext context, State state, ModuleTurn turn, int rateMs)
+    private static void QueueHostRate(ModuleContext context, State state, ModuleTurn turn, int rateMs, bool now = false)
     {
-        if (!state.Features.TryGetValue(FeatureRate, out var rateIndex))
+        if (!state.TryIndex(FeatureRate, out var rateIndex))
             return;
-        if (state.RateRejected && state.LastWantedRate == rateMs)
+        // A rate the mouse rejects, or reports back differently, is not asked on
+        // every poll. A new rate or the Apply button does not wait.
+        if (state.LastWantedRate != rateMs)
+            state.RateAttempts = 0;
+        else if (!now && Environment.TickCount64 < state.RateRetryAt)
             return;
         if (context.Exchanges.Any(item => item.Id == "rate-now" && item.Success))
             return;
         turn.Requests.Add(Hidpp.Request("rate", state.DeviceIndex, rateIndex, 2, [(byte)rateMs], "set report rate"));
         turn.Requests.Add(Hidpp.Request("rate-now", state.DeviceIndex, rateIndex, 1, [], "read report rate"));
         state.LastWantedRate = rateMs;
+        state.RateAttempts++;
+        state.RateRetryAt = state.RateAttempts >= 3 ? Environment.TickCount64 + RetryPauseMs : 0;
+    }
+
+    // The mouse can change its rate with its mode or after sleep, so the last read
+    // is worth nothing then.
+    private static void ForgetRate(State state)
+    {
+        state.ReportRateMs = "";
+        state.RateReads = 0;
+        state.RateAttempts = 0;
+        state.RateRetryAt = 0;
+    }
+
+    // A mode switch can reset the listener, the button map and the wheel.
+    private static void NoteMode(State state, int mode)
+    {
+        if (state.OnboardMode == mode)
+            return;
+        state.OnboardMode = mode;
+        ForgetRate(state);
+        state.SpyMapHex = "";
+        state.SpyStarted = false;
+        state.WheelSettled = false;
+        state.WheelAttempts = 0;
+        state.WheelRetryAt = 0;
+        if (mode != ModeOnboard)
+            return;
+        state.ArmAttempts = 0;
+        state.ArmRetryAt = 0;
+    }
+
+    private static void QueueMode(State state, ModuleTurn turn, byte mode, int timeoutMs = 1500)
+    {
+        if (!state.TryIndex(FeatureOnboard, out var index))
+            return;
+        turn.Requests.Add(Hidpp.Request("onboard-mode-set", state.DeviceIndex, index, 1, [mode], "set " + ModeName(mode) + " profile mode", timeoutMs));
+        turn.Requests.Add(Hidpp.Request("onboard-mode", state.DeviceIndex, index, 2, [], "read onboard mode", timeoutMs));
     }
 
     // ----- response handling ---------------------------------------------------------
 
     private static void Consume(State state, ModuleContext context, DeviceSnapshot snapshot, ModuleTurn turn)
     {
-        // The receiver reports a (re)connected mouse with HID++ 1.0 notification
-        // 0x41. A reconnected mouse has dropped host mode, the listener and the
-        // wheel divert, so start over from ping.
-        if (state.Phase == "poll" && context.Unsolicited.Any(report => report.Length > 4 && report[0] == 0x10 && report[2] == 0x41))
-            Rearm(state, turn, "the mouse reconnected to the receiver");
+        // A mouse that was switched on or came back announces it with a wireless
+        // status event. It has dropped host mode, the listener and the wheel divert.
+        if (state.TryIndex(FeatureLink, out var link)
+            && context.Unsolicited.Any(report => G604Controls.IsReconnect(report, link)))
+            Rearm(state, turn, "the mouse reconnected");
+
+        var listened = Listening(state);
 
         foreach (var exchange in context.Exchanges)
         {
+            if (IsRejection(exchange.Response, out var code))
+            {
+                OnRejected(state, exchange, code, turn);
+                continue;
+            }
+
             if (!exchange.Success || exchange.Response.Length < 7)
             {
                 OnFailedExchange(state, exchange, turn);
                 state.ConsecutiveFails++;
-                if (state.ConsecutiveFails >= 3 && state.Phase == "poll")
+                if (state.ConsecutiveFails >= 3 && state.Phase != "ping")
                     Rearm(state, turn, "the mouse stopped answering");
                 continue;
             }
 
             state.ConsecutiveFails = 0;
-
-            var response = exchange.Response;
-            if (response.Length > 2 && response[2] is 0x8F or 0xFF)
-            {
-                var code = response.Length > 5 ? response[5] : (byte)0;
-                turn.DebugLines.Add("HID++ error on " + exchange.Id + " code " + code + " " + Convert.ToHexString(response));
-                if (exchange.Id == "rate")
-                    state.RateRejected = true;
-                if (exchange.Id == "battery")
-                    state.BatteryNextAt = Environment.TickCount64 + 60000;
-                if (exchange.Id is "spy-index" or "battery-index")
-                    NoteEarlyMiss(state, exchange.Id);
-                if (exchange.Id is "sector-begin" or "sector-write" or "sector-end")
-                {
-                    state.MacroPending = "";
-                    state.MacroRetryAt = Environment.TickCount64 + 20000;
-                }
-                continue;
-            }
-
             Apply(state, snapshot, turn, exchange);
+        }
+
+        if (!listened && Listening(state))
+        {
+            state.ArmAttempts = 0;
+            state.ArmRetryAt = 0;
+            turn.DebugLines.Add("G604 host pipe has the mouse in software mode and plays its buttons.");
         }
 
         ReadSpy(state, context, turn);
     }
 
+    // 0xFF is an error from the mouse. 0x8F comes from the receiver; codes 4, 8 and
+    // 9 there mean it could not reach the mouse, which is a lost reply.
+    private static bool IsRejection(byte[] response, out byte code)
+    {
+        code = response.Length > 5 ? response[5] : (byte)0;
+        return response.Length > 5 && (response[2] == 0xFF || (response[2] == 0x8F && code is not (4 or 8 or 9)));
+    }
+
+    private static void OnRejected(State state, ProtocolExchange exchange, byte code, ModuleTurn turn)
+    {
+        turn.DebugLines.Add("HID++ error on " + exchange.Id + " code " + code + " " + Convert.ToHexString(exchange.Response));
+        OnFailedExchange(state, exchange, turn);
+        if (exchange.Id == "rate")
+            state.RateRetryAt = Environment.TickCount64 + RetryPauseMs;
+
+        // The mouse answered, so the link is fine. Only "no such feature index"
+        // (6) says the feature list is stale; reconnecting reads it again.
+        state.ConsecutiveFails = code == 6 ? state.ConsecutiveFails + 1 : 0;
+        if (state.ConsecutiveFails >= 3 && state.Phase != "ping")
+        {
+            state.Features.Clear();
+            Rearm(state, turn, "the mouse does not know the feature list");
+        }
+    }
+
+    // Nothing the mouse was told survives a reconnect, so forget all of it. What
+    // cannot change stays: the feature list, the name and a finished memory dump.
     private static void Rearm(State state, ModuleTurn turn, string reason)
     {
-        state.Phase = "ping";
-        state.ConsecutiveFails = 0;
-        state.ReportRateMs = "";
-        state.RateReads = 0;
         turn.DebugLines.Add("G604 host pipe re-arms because " + reason + ".");
+        state.Phase = "ping";
+        state.PingFails = 0;
+        state.PingNextAt = 0;
+        state.ConsecutiveFails = 0;
+        state.OnboardMode = 0;
+        ForgetRate(state);
+        state.SpyStarted = false;
+        state.SpyStopped = false;
+        state.SpyMapHex = "";
+        state.SpyMask = 0;
+        state.WheelSettled = false;
+        state.WheelAttempts = 0;
+        state.WheelRetryAt = 0;
+        state.ArmAttempts = 0;
+        state.ArmRetryAt = 0;
+        state.LookupTries = 0;
+        state.LookupRetryAt = 0;
+        state.NameAttempts = 0;
+        state.InfoFails = 0;
+        state.SectorReadFails = 0;
+        if (state.DumpComplete)
+            return;
+        state.ProfileFormat = -1;
+        state.DumpSector = 0;
+        state.DumpOffset = 0;
+        state.DumpBuffer = [];
+        state.SectorHex.Clear();
+        state.CrcVerified = false;
+        state.DumpRetries = 0;
     }
 
     private static void OnFailedExchange(State state, ProtocolExchange exchange, ModuleTurn turn)
@@ -387,21 +500,13 @@ public sealed class G604Module : IDeviceModule
                 state.PingFails++;
                 state.PingNextAt = Environment.TickCount64 + Math.Min(1000L * state.PingFails, 5000L);
                 break;
-            case "spy-index":
-            case "battery-index":
-                NoteEarlyMiss(state, exchange.Id);
-                break;
             case "onboard-info":
                 state.InfoFails++;
-                break;
-            case "spy-stop":
-                state.SpyStopped = true;
                 break;
             case "sector-begin":
             case "sector-write":
             case "sector-end":
                 state.MacroPending = "";
-                state.MacroRetryAt = Environment.TickCount64 + 20000;
                 break;
         }
 
@@ -411,86 +516,23 @@ public sealed class G604Module : IDeviceModule
     private static void Apply(State state, DeviceSnapshot snapshot, ModuleTurn turn, ProtocolExchange exchange)
     {
         var payload = exchange.Response.AsSpan(4);
+        var lookup = Array.Find(Wanted, item => item.Request == exchange.Id);
+        if (lookup.Feature != 0)
+        {
+            state.Features[lookup.Feature] = payload[0];
+            return;
+        }
+
         switch (exchange.Id)
         {
-            case "spy-index" when payload.Length >= 1 && payload[0] != 0:
-                state.Features[FeatureSpy] = payload[0];
-                state.EarlySpyIndex = true;
-                break;
-            case "battery-index" when payload.Length >= 1 && payload[0] != 0:
-                state.Features[FeatureBattery] = payload[0];
-                state.EarlyBatteryIndex = true;
-                break;
-            case "wheel-index":
-                // Resolve the hi-res wheel feature directly (the full feature walk
-                // is unreliable on this receiver). Index 0 means unsupported.
-                if (payload.Length >= 1 && payload[0] != 0)
-                {
-                    state.Features[FeatureWheel] = payload[0];
-                    turn.DebugLines.Add("G604 wheel feature resolved at index " + payload[0] + ".");
-                }
-                else
-                {
-                    state.WheelSettled = true;
-                    turn.DebugLines.Add("G604 wheel feature not supported; leaving scrolling native.");
-                }
-                break;
             case "ping":
-                state.Phase = "feature-set";
+                state.Phase = "features";
                 state.PingFails = 0;
                 state.PingNextAt = 0;
                 if (payload.Length > 3)
                     state.Protocol = "HID++ " + payload[2] + "." + payload[3];
                 snapshot.Connected = true;
                 snapshot.Link = "connected";
-                // A (re)connect can silently reset the button-listener map and the
-                // wheel mode on the mouse. The receiver on this device reconnects
-                // often, so never trust a previous connection's arming: force the
-                // listener map and the native-wheel assertion to be re-applied from
-                // scratch this connection.
-                state.SpyStarted = false;
-                state.SpyStopped = false;
-                state.SpyMapHex = "";
-                state.SpyMapPending = "";
-                state.SpyMapVerified = false;
-                state.WheelSettled = false;
-                state.WheelAttempts = 0;
-                state.WheelRetryAt = 0;
-                state.WheelIndexTries = 0;
-                state.HostModeAttempts = 0;
-                state.OnboardMode = 0;
-                state.ConsecutiveFails = 0;
-                state.InfoFails = 0;
-                state.SectorReadFails = 0;
-                // A finished dump stays valid across a reconnect (the flash does not
-                // change while the link is down), so the Onboard Memory editor keeps
-                // its data. Only a partial dump restarts.
-                if (!state.DumpComplete)
-                {
-                    state.ProfileFormat = -1;
-                    state.DumpSector = 0;
-                    state.DumpOffset = 0;
-                    state.DumpBuffer = [];
-                    state.SectorHex.Clear();
-                    state.CrcVerified = false;
-                    state.DumpRetries = 0;
-                }
-                break;
-            case "feature-set-index":
-                state.FeatureSetIndex = payload[0];
-                state.Phase = "feature-count";
-                break;
-            case "feature-count":
-                state.FeatureCount = payload[0];
-                state.FeatureCursor = 0;
-                state.Phase = "feature-id";
-                break;
-            case "feature-id" when payload.Length >= 2:
-                var id = (payload[0] << 8) | payload[1];
-                state.Features[id] = (byte)state.FeatureCursor;
-                state.FeatureCursor++;
-                if (state.FeatureCursor >= state.FeatureCount)
-                    state.Phase = "poll";
                 break;
             case "battery" when payload.Length >= 1:
                 state.BatteryPercent = payload[0];
@@ -516,6 +558,11 @@ public sealed class G604Module : IDeviceModule
                 if (TryMouseRateGet(exchange, out var mouseMs) && mouseMs is 1 or 2 or 4 or 8)
                 {
                     state.ReportRateMs = mouseMs.ToString();
+                    if (mouseMs == state.LastWantedRate)
+                    {
+                        state.RateAttempts = 0;
+                        state.RateRetryAt = 0;
+                    }
                     snapshot.Values["reportRateMs"] = state.ReportRateMs;
                 }
                 break;
@@ -528,11 +575,24 @@ public sealed class G604Module : IDeviceModule
                 state.SpyStarted = false;
                 state.SpyMapHex = "";
                 break;
+            case "spy-map-restore":
+                state.MapRestored = true;
+                state.MapChecks = 0;
+                break;
+            case "spy-map-verify" when payload.Length >= 16:
+                // Anything silenced here would stay dead without DeviceHub.
+                var left = Convert.ToHexString(payload[..16]);
+                state.MapChecked = IsFactoryMap(left);
+                state.MapRestored = state.MapChecked;
+                if (state.MapChecked)
+                    state.HandBackAttempts = 0;
+                else
+                    turn.DebugLines.Add("G604 host pipe gives the buttons back again, the mouse still has " + left + ".");
+                break;
             case "spy-map-set":
-                state.SpyMapHex = state.SpyMapPending.Length > 0 ? state.SpyMapPending : G604Controls.DivertMapHex();
+                state.SpyMapHex = G604Controls.DivertMapHex();
                 state.MapRestored = false;
-                state.VerifyAt = Environment.TickCount64 + 5000;
-                turn.DebugLines.Add("G604 host pipe set button spy map " + state.SpyMapHex + ".");
+                state.VerifyAt = Environment.TickCount64 + 1000;
                 break;
             case "spy-map-read" or "spy-map-check" when payload.Length >= 16:
                 var read = Convert.ToHexString(payload[..16]);
@@ -550,6 +610,7 @@ public sealed class G604Module : IDeviceModule
                     state.SpyStarted = false;
                     state.WheelSettled = false;
                     state.WheelAttempts = 0;
+                    ForgetRate(state);
                     turn.DebugLines.Add("G604 host pipe re-arms because the mouse reset its button map to " + read + ".");
                 }
 
@@ -559,14 +620,12 @@ public sealed class G604Module : IDeviceModule
                 var wasSettled = state.WheelSettled;
                 state.WheelModeByte = payload[0];
                 state.WheelSettled = state.WheelWanted >= 0 && (payload[0] & 0x01) == (state.WheelWanted & 0x01);
+                if (!wasSettled && state.WheelSettled)
+                    state.VerifyAt = Math.Max(state.VerifyAt, Environment.TickCount64 + 1000);
                 if (!wasSettled || !state.WheelSettled)
                     turn.DebugLines.Add("G604 wheel feature mode byte 0x" + payload[0].ToString("X2")
                         + " (" + ((payload[0] & 0x01) == 0 ? "native scrolling" : "DeviceHub replays the wheel") + ")"
                         + (wasSettled && !state.WheelSettled ? "; something changed it, setting it again." : "."));
-                break;
-            case "wheel-mode-set":
-                // The read-back that follows decides WheelSettled.
-                turn.DebugLines.Add("G604 wheel feature set request acknowledged.");
                 break;
             case "sector-end" when state.MacroPending.Length > 0:
                 if (state.PendingSectorIndex > 0 && state.PendingSectorIndex < state.SectorHex.Count && state.PendingSectorHex.Length > 0)
@@ -574,39 +633,11 @@ public sealed class G604Module : IDeviceModule
                 state.MacroPending = "";
                 turn.DebugLines.Add("G604 profile stored in onboard slot " + state.PendingSectorIndex + ".");
                 break;
-            case "onboard-mode" when payload.Length >= 1 && payload[0] is ModeOnboard or ModeHost:
-                if (state.OnboardMode == ModeHost && payload[0] == ModeOnboard && Listening(state))
+            case "onboard-mode" or "onboard-mode-set" when payload.Length >= 1 && payload[0] is ModeOnboard or ModeHost:
+                if (payload[0] == ModeOnboard && Listening(state))
                     turn.DebugLines.Add("G604 host pipe re-arms because the mouse fell back to onboard mode.");
-                state.OnboardMode = payload[0];
-                state.HostModeAttempts = 0;
+                NoteMode(state, payload[0]);
                 snapshot.Values["onboardMode"] = ModeName(state.OnboardMode);
-                break;
-            case "onboard-mode-set" when payload.Length >= 1 && payload[0] is ModeOnboard or ModeHost:
-                state.OnboardMode = payload[0];
-                snapshot.Values["onboardMode"] = ModeName(state.OnboardMode);
-                // A mode switch can reset the wheel and the listener; arm both again.
-                state.WheelSettled = false;
-                state.WheelAttempts = 0;
-                if (payload[0] == ModeHost)
-                {
-                    state.SpyMapHex = "";
-                    state.SpyStarted = false;
-                }
-
-                break;
-            case "host-mode" when payload.Length >= 1 && payload[0] == ModeHost:
-                state.OnboardMode = ModeHost;
-                state.HostModeAttempts = 0;
-                snapshot.Values["onboardMode"] = "host";
-                // Switching profile mode can reset the listener and the wheel;
-                // re-arm both next pass.
-                state.SpyMapHex = "";
-                state.SpyStarted = false;
-                state.WheelSettled = false;
-                state.WheelAttempts = 0;
-                break;
-            case "onboard-profile" when payload.Length >= 2:
-                state.ActiveProfileIndex = payload[1] > 0 ? payload[1] : payload[0];
                 break;
             case "onboard-info" when payload.Length >= 10:
                 state.MemoryModel = payload[0];
@@ -632,10 +663,6 @@ public sealed class G604Module : IDeviceModule
                 state.NameOffset += chunk.Length == 0 ? Math.Max(state.NameLength, 1) : chunk.Length;
                 if (state.Name.Contains("G604", StringComparison.OrdinalIgnoreCase))
                     state.IdentityConfirmed = true;
-                break;
-            case "fw-index" when payload.Length >= 1 && payload[0] != 0:
-                state.Features[FeatureDeviceInfo] = payload[0];
-                state.FirmwareTries = 0;
                 break;
             case "firmware" when payload.Length >= 7:
                 if (FormatFirmware(payload) is { } firmware)
@@ -693,7 +720,7 @@ public sealed class G604Module : IDeviceModule
     {
         state.Pressed.Clear();
         state.Released.Clear();
-        if (!state.Features.TryGetValue(FeatureSpy, out var spy))
+        if (!state.TryIndex(FeatureSpy, out var spy))
             return;
 
         foreach (var report in context.Unsolicited)
@@ -724,149 +751,94 @@ public sealed class G604Module : IDeviceModule
 
     // ----- scheduling ----------------------------------------------------------------
 
-    // The button listener and the first battery read go out before the rest of the
-    // feature walk so the mouse attaches fast. Battery then repeats once a minute.
-    private static ProtocolRequest? Schedule(State state, ModuleContext context, ModuleTurn turn)
-    {
-        var onboard = ProfileWantsOnboard(context);
-        if (Attach(state, context, turn, onboard) is { } early)
-            return early;
-        if (turn.Requests.Count > 0)
-            return null;
-        if (Connect(state) is { } connect)
-            return connect;
-        if (onboard)
-        {
-            // Leave software mode (stop the listener, enter onboard mode) before
-            // anything else, so the host never diverts while the mouse plays macros.
-            var ready = context.Identity.ProductId != 0xC539 || state.IdentityConfirmed;
-            if (ready && state.Phase == "poll" && EnterOnboard(state, turn))
-                return null;
-            if (DumpStep(state, turn))
-                return null;
-        }
-
-        if (Maintain(state, context, turn, onboard))
-            return null;
-
-        // The wheel follows the mode once the listener is armed / onboard mode is
-        // settled. The listener keeps priority so buttons arm fast.
-        var wheelReady = context.Identity.ProductId != 0xC539 || state.IdentityConfirmed;
-        if (wheelReady && EnsureWheel(state, turn, onboard))
-            return null;
-        if (!onboard && SyncHostRate(state, context, turn))
-            return null;
-
-        // A memory dump would otherwise sit in front of the firmware read for a
-        // long time. Ask for the firmware first, then dump. A due listener check
-        // with no dump waiting still goes out on this pass.
-        if (!onboard && DumpAhead(state) && state.Phase == "poll" && ReadDeviceFacts(state) is { } earlyFacts)
-            return earlyFacts;
-        if (!onboard && wheelReady && DumpStep(state, turn))
-            return null;
-        if (!onboard && VerifySoftware(state, turn))
-            return null;
-        if (state.Phase == "poll" && ReadDeviceFacts(state) is { } facts)
-            return facts;
-
-        return Live(state);
-    }
-
-    // While energy saving is on, the poll is told the rate to use. Write it
-    // here, on the session that already has the mouse, until the mouse reports it.
-    private static bool SyncHostRate(State state, ModuleContext context, ModuleTurn turn)
-    {
-        if (context.HostReportRateMs is not int desired || desired is not (1 or 2 or 4 or 8))
-            return false;
-        if (state.Phase != "poll" || !state.Features.TryGetValue(FeatureRate, out _))
-            return false;
-        if (state.ReportRateMs == desired.ToString())
-            return false;
-        QueueHostRate(context, state, turn, desired);
-        return turn.Requests.Count > 0;
-    }
-
-    private static ProtocolRequest? Attach(State state, ModuleContext context, ModuleTurn turn, bool onboard)
-    {
-        if (state.Phase is not ("feature-set" or "feature-count" or "feature-id"))
-            return null;
-
-        if (!state.EarlySpyIndex && !state.Features.ContainsKey(FeatureSpy))
-        {
-            state.EarlySpyIndex = true;
-            return Hidpp.Request("spy-index", state.DeviceIndex, 0x00, 0, [0x81, 0x10], "button listener", 800);
-        }
-
-        // Firmware does not depend on the button listener. Read it before the
-        // rest of the walk so the details page is not waiting on the memory dump.
-        if (string.IsNullOrEmpty(state.Firmware) && ReadDeviceFacts(state) is { } facts)
-            return facts;
-
-        // Only software mode arms the listener early; onboard mode needs the memory
-        // dump first and sets up during the poll phase.
-        if (!onboard && state.Features.ContainsKey(FeatureSpy) && !Listening(state) && EnsureListener(state, turn))
-            return null;
-
-        if (!state.EarlyBatteryIndex && !state.Features.ContainsKey(FeatureBattery))
-        {
-            state.EarlyBatteryIndex = true;
-            return Hidpp.Request("battery-index", state.DeviceIndex, 0x00, 0, [0x10, 0x00], "battery feature", 800);
-        }
-
-        return Live(state);
-    }
-
-    private static ProtocolRequest? Connect(State state)
+    private static void Schedule(State state, ModuleContext context, ModuleTurn turn)
     {
         if (state.Phase == "ping")
         {
             // A sleeping mouse ignores pings; back off so the link and the log stay quiet.
-            if (Environment.TickCount64 < state.PingNextAt)
-                return null;
-            return Hidpp.Request("ping", state.DeviceIndex, 0x00, 1, [0x00, 0x00, 0x00], "ping");
-        }
-        if (state.Phase == "feature-set")
-            return Hidpp.Request("feature-set-index", state.DeviceIndex, 0x00, 0, [0x00, 0x01], "resolve feature set");
-        if (state.Phase == "feature-count")
-            return Hidpp.Request("feature-count", state.DeviceIndex, state.FeatureSetIndex, 0, [], "feature count");
-        if (state.Phase == "feature-id")
-            return Hidpp.Request("feature-id", state.DeviceIndex, state.FeatureSetIndex, 1, [(byte)state.FeatureCursor], "feature id");
-        if (state.Phase == "poll"
-            && !state.IdentityConfirmed
-            && state.NameAttempts < 8
-            && state.Features.TryGetValue(FeatureName, out var nameFeature)
-            && (state.NameLength < 0 || state.NameOffset < state.NameLength))
-        {
-            state.NameAttempts++;
-            if (state.NameLength < 0)
-                return Hidpp.Request("name-count", state.DeviceIndex, nameFeature, 0, [], "device name length");
-            return Hidpp.Request("name", state.DeviceIndex, nameFeature, 1, [(byte)Math.Min(state.NameOffset, 255)], "device name");
+            if (Environment.TickCount64 >= state.PingNextAt)
+                turn.Requests.Add(Hidpp.Request("ping", state.DeviceIndex, 0x00, 1, [0x00, 0x00, 0x00], "ping"));
+            return;
         }
 
-        return null;
+        if (state.Phase == "features")
+        {
+            if (state.LookupTries < 3 && LookUp(state, turn))
+                return;
+            state.Phase = "poll";
+        }
+
+        // Nothing is written to a receiver before the mouse behind it said its name.
+        var known = context.Identity.ProductId != 0xC539 || state.IdentityConfirmed;
+        var onboard = ProfileWantsOnboard(context);
+        if (!known)
+            ReadName(state, turn);
+        else if (onboard)
+        {
+            if (EnterOnboard(state, turn))
+                return;
+            EnsureWheel(state, turn, onboard);
+        }
+        else
+        {
+            if (Arm(state, turn))
+                return;
+            EnsureWheel(state, turn, onboard);
+            SyncHostRate(state, context, turn);
+            VerifySoftware(state, turn);
+        }
+
+        if (Environment.TickCount64 >= state.LookupRetryAt)
+        {
+            state.LookupRetryAt = Environment.TickCount64 + 5000;
+            LookUp(state, turn);
+        }
+
+        ReadDeviceFacts(state, turn);
+        ReadBattery(state, turn);
+        if (known)
+            DumpStep(state, turn);
+    }
+
+    // Ask for every feature index that is still missing. The receiver can drop a
+    // reply, so a missing answer is asked again; an index of 0 is an answer.
+    private static bool LookUp(State state, ModuleTurn turn)
+    {
+        state.LookupTries++;
+        var missing = Wanted.Where(item => !state.Features.ContainsKey(item.Feature)).ToList();
+        foreach (var (id, feature) in missing)
+            turn.Requests.Add(Hidpp.Request(id, state.DeviceIndex, 0x00, 0, [(byte)(feature >> 8), (byte)feature], "look up feature " + feature.ToString("X4"), 800));
+        return missing.Count > 0;
+    }
+
+    private static void ReadName(State state, ModuleTurn turn)
+    {
+        if (state.NameAttempts >= 8 || !state.TryIndex(FeatureName, out var name))
+            return;
+        state.NameAttempts++;
+        if (state.NameLength < 0 || state.NameOffset >= state.NameLength)
+        {
+            state.NameOffset = 0;
+            turn.Requests.Add(Hidpp.Request("name-count", state.DeviceIndex, name, 0, [], "device name length"));
+        }
+
+        turn.Requests.Add(Hidpp.Request("name", state.DeviceIndex, name, 1, [(byte)Math.Min(state.NameOffset, 255)], "device name"));
+    }
+
+    // While energy saving is on, the poll is told the rate to use. Write it
+    // here, on the session that already has the mouse, until the mouse reports it.
+    private static void SyncHostRate(State state, ModuleContext context, ModuleTurn turn)
+    {
+        if (context.HostReportRateMs is int desired and (1 or 2 or 4 or 8) && state.ReportRateMs != desired.ToString())
+            QueueHostRate(context, state, turn, desired);
     }
 
     // Read the onboard memory so onboard mode can plan the active profile sector and
     // the Onboard Memory editor can list every slot. Queues a batch of sector reads
     // per poll (into turn) so the dump finishes in a few cycles on this slow receiver
-    // link instead of one 16-byte read every couple of polls. Returns true when it
-    // queued work.
-    private static bool DumpAhead(State state)
+    // link instead of one 16-byte read every couple of polls.
+    private static void DumpStep(State state, ModuleTurn turn)
     {
-        if (state.Phase != "poll" || !state.Features.ContainsKey(FeatureOnboard))
-            return false;
-        if (state.ProfileFormat < 0)
-            return state.InfoFails < 12 && Environment.TickCount64 >= state.InfoRetryAt;
-        if (state.DumpComplete || state.SectorSize is < 18 or > 512 || state.SectorCount is < 1 or > 32)
-            return false;
-        return true;
-    }
-
-    private static bool DumpStep(State state, ModuleTurn turn)
-    {
-        if (state.Phase != "poll")
-            return false;
-
         if (state.DumpComplete && !state.CrcVerified && state.DumpRetries < 3 && Environment.TickCount64 >= state.DumpRetryAt)
         {
             state.DumpComplete = false;
@@ -878,26 +850,26 @@ public sealed class G604Module : IDeviceModule
             state.DumpRetryAt = Environment.TickCount64 + 20000;
         }
 
-        if (!state.Features.TryGetValue(FeatureOnboard, out var onboardIdx))
-            return false;
+        if (!state.TryIndex(FeatureOnboard, out var onboardIdx))
+            return;
 
         // The onboard-info read is the gate for the whole dump, so keep retrying it
         // through transient link drops instead of giving up after a couple of misses.
         if (state.ProfileFormat < 0)
         {
             if (state.InfoFails >= 12 || Environment.TickCount64 < state.InfoRetryAt)
-                return false;
+                return;
             state.InfoRetryAt = Environment.TickCount64 + 1500;
             turn.Requests.Add(Hidpp.Request("onboard-info", state.DeviceIndex, onboardIdx, 0, [], "onboard info", 1000));
-            return true;
+            return;
         }
 
         if (state.DumpComplete)
-            return false;
+            return;
         if (state.SectorSize is < 18 or > 512 || state.SectorCount is < 1 or > 32)
         {
             state.DumpComplete = true;
-            return false;
+            return;
         }
 
         // Batch the remaining reads of the current sector. Responses arrive in order,
@@ -916,111 +888,51 @@ public sealed class G604Module : IDeviceModule
                 "read onboard sector"));
             simOffset += 16;
         }
-
-        return turn.Requests.Count > 0;
-    }
-
-    // Keep the chosen mode in force: software arms the listener. Onboard mode plays
-    // the mouse's own memory, which only changes when a profile is copied onto a
-    // slot. Returns true when a request was queued.
-    private static bool Maintain(State state, ModuleContext context, ModuleTurn turn, bool onboard)
-    {
-        if (state.Phase != "poll" || Environment.TickCount64 < state.MacroRetryAt)
-            return false;
-        if (context.Identity.ProductId == 0xC539 && !state.IdentityConfirmed)
-            return false;
-        if (!state.Features.ContainsKey(FeatureOnboard) && !state.Features.ContainsKey(FeatureSpy))
-            return false;
-        if (state.MacroPending.Length > 0)
-            return false;
-
-        return !onboard && EnsureSoftware(state, context, turn);
     }
 
     // ----- software (listener) mode --------------------------------------------------
 
-    private static bool EnsureSoftware(State state, ModuleContext context, ModuleTurn turn)
-    {
-        if (context.ListenerHeard)
-        {
-            if (state.OnboardMode == 0)
-                state.OnboardMode = ModeHost;
-            state.SpyStarted = true;
-            state.SpyStopped = false;
-        }
-
-        if (Listening(state))
-            return false;
-        return EnsureListener(state, turn);
-    }
-
     private static bool Listening(State state)
     {
-        if (!state.Features.ContainsKey(FeatureSpy) || !state.SpyStarted)
+        if (!state.TryIndex(FeatureSpy, out _) || !state.SpyStarted)
             return false;
-        if (state.Features.ContainsKey(FeatureOnboard) && state.OnboardMode != ModeHost)
+        if (state.TryIndex(FeatureOnboard, out _) && state.OnboardMode != ModeHost)
             return false;
         if (!state.SpyMapHex.Equals(G604Controls.DivertMapHex(), StringComparison.OrdinalIgnoreCase))
             return false;
         return true;
     }
 
-    private static bool EnsureListener(State state, ModuleTurn turn)
+    // Take the mouse over in one go: host mode, the button listener, the map that
+    // silences what DeviceHub plays (left/right stay native), and the wheel. The
+    // order matters, a mode switch resets the rest. Returns true when queued.
+    private static bool Arm(State state, ModuleTurn turn)
     {
-        // 1. Put the mouse in host mode so DeviceHub owns the buttons.
-        if (state.Features.TryGetValue(FeatureOnboard, out var mode) && state.OnboardMode != ModeHost)
-        {
-            if (state.OnboardMode == 0 && state.HostModeAttempts < 2)
-            {
-                state.HostModeAttempts++;
-                turn.Requests.Add(Hidpp.Request("onboard-mode", state.DeviceIndex, mode, 2, [], "read onboard mode"));
-                return true;
-            }
-
-            if (state.HostModeAttempts >= 6)
-            {
-                // The receiver keeps dropping the mode exchange; arm the listener anyway.
-                state.OnboardMode = ModeHost;
-            }
-            else
-            {
-                state.HostModeAttempts++;
-                turn.Requests.Add(Hidpp.Request("host-mode", state.DeviceIndex, mode, 1, [ModeHost], "set host profile mode"));
-                turn.Requests.Add(Hidpp.Request("onboard-mode", state.DeviceIndex, mode, 2, [], "read onboard mode"));
-                turn.DebugLines.Add("G604 host pipe is playing the DeviceHub macros.");
-                return true;
-            }
-        }
-
-        if (!state.Features.TryGetValue(FeatureSpy, out var spy))
+        if (Listening(state) || !state.TryIndex(FeatureSpy, out var spy) || Environment.TickCount64 < state.ArmRetryAt)
             return false;
+        CountAttempt(state);
 
-        // 2. Start the button listener.
-        if (!state.SpyStarted)
-        {
-            turn.Requests.Add(Hidpp.Request("spy-start", state.DeviceIndex, spy, 1, [], "start button spy"));
-            return true;
-        }
-
-        // 3. Remember the mouse's own remap table so leaving software mode can put it back.
-        if (state.FactoryMapHex.Length == 0 && state.FactoryReads < 2)
-        {
-            state.FactoryReads++;
+        QueueMode(state, turn, ModeHost);
+        // Remember the mouse's own map so leaving software mode can put it back.
+        if (state.FactoryMapHex.Length == 0)
             turn.Requests.Add(Hidpp.Request("spy-map-read", state.DeviceIndex, spy, 3, [], "read button spy map", 800));
-            return true;
-        }
+        turn.Requests.Add(Hidpp.Request("spy-start", state.DeviceIndex, spy, 1, [], "start button spy"));
+        turn.Requests.Add(Hidpp.Request("spy-map-set", state.DeviceIndex, spy, 4, G604Controls.DivertMap(), "set button spy map"));
+        // Even without an answer the mouse may have taken them.
+        state.SpyStopped = false;
+        state.MapRestored = false;
+        state.MapChecked = false;
+        state.WheelSettled = false;
+        state.WheelRetryAt = 0;
+        EnsureWheel(state, turn, onboard: false);
+        return true;
+    }
 
-        // 4. Silence every control DeviceHub plays (left/right stay native).
-        var wanted = G604Controls.DivertMapHex();
-        if (!state.SpyMapHex.Equals(wanted, StringComparison.OrdinalIgnoreCase))
-        {
-            state.SpyMapPending = wanted;
-            turn.Requests.Add(Hidpp.Request("spy-map-set", state.DeviceIndex, spy, 4, G604Controls.DivertMap(), "set button spy map"));
-            turn.DebugLines.Add("G604 host pipe is playing the DeviceHub macros.");
-            return true;
-        }
-
-        return false;
+    // A mouse that refuses a mode is asked again, but not all the time.
+    private static void CountAttempt(State state)
+    {
+        state.ArmAttempts++;
+        state.ArmRetryAt = state.ArmAttempts >= 3 ? Environment.TickCount64 + 5000 : 0;
     }
 
     // Put the hi-res wheel (0x2121) where the mode needs it. mode byte bit0 =
@@ -1029,7 +941,7 @@ public sealed class G604Module : IDeviceModule
     //             native wheel output, so (like G HUB) the wheel is diverted and
     //             DeviceHub replays every notch from the HID read thread.
     //   onboard:  the flash profile plays the wheel natively.
-    private static bool EnsureWheel(State state, ModuleTurn turn, bool onboard)
+    private static void EnsureWheel(State state, ModuleTurn turn, bool onboard)
     {
         var wanted = onboard ? 0x00 : 0x01;
         if (state.WheelWanted != wanted)
@@ -1039,19 +951,8 @@ public sealed class G604Module : IDeviceModule
             state.WheelAttempts = 0;
         }
 
-        if (state.Phase != "poll" || state.WheelSettled || Environment.TickCount64 < state.WheelRetryAt)
-            return false;
-        if (!state.Features.TryGetValue(FeatureWheel, out var wheel))
-        {
-            // Resolve the hi-res wheel feature index via root, since the feature
-            // walk often does not reach it on this receiver. Retry a few times
-            // because the receiver link drops requests.
-            if (state.WheelIndexTries >= 3)
-                return false;
-            state.WheelIndexTries++;
-            turn.Requests.Add(Hidpp.Request("wheel-index", state.DeviceIndex, 0x00, 0, [0x21, 0x21], "hi-res wheel feature", 800));
-            return true;
-        }
+        if (state.WheelSettled || Environment.TickCount64 < state.WheelRetryAt || !state.TryIndex(FeatureWheel, out var wheel))
+            return;
 
         // The receiver drops requests; keep retrying, but slow down after a few misses.
         state.WheelAttempts++;
@@ -1062,7 +963,6 @@ public sealed class G604Module : IDeviceModule
         turn.DebugLines.Add(wanted == 0
             ? "G604 wheel feature set to native scrolling."
             : "G604 wheel feature sends the wheel to DeviceHub.");
-        return true;
     }
 
     // ----- onboard (on-device) mode --------------------------------------------------
@@ -1071,17 +971,15 @@ public sealed class G604Module : IDeviceModule
     // while a transition request is still outstanding.
     private static bool EnterOnboard(State state, ModuleTurn turn)
     {
-        // Switch the mouse into onboard playback FIRST and only stop the software
-        // listener once onboard mode is actually confirmed. If the mode switch is
-        // flaky, the listener keeps playing the assignments instead of leaving the
-        // mouse stranded with nothing active.
-        if (state.Features.TryGetValue(FeatureOnboard, out var onboard) && state.OnboardMode != ModeOnboard)
+        if (state.TryIndex(FeatureOnboard, out _) && state.OnboardMode != ModeOnboard)
         {
+            if (Environment.TickCount64 < state.ArmRetryAt)
+                return false;
+            CountAttempt(state);
             // Hand the buttons back in the same step: the software map must never
             // sit on top of the flash profile, or those controls go silent.
-            QueueHandBack(state, turn);
-            turn.Requests.Add(Hidpp.Request("onboard-mode-set", state.DeviceIndex, onboard, 1, [ModeOnboard], "set onboard profile mode"));
-            turn.Requests.Add(Hidpp.Request("onboard-mode", state.DeviceIndex, onboard, 2, [], "read onboard mode"));
+            QueueHandBack(state, turn, now: true);
+            QueueMode(state, turn, ModeOnboard);
             turn.DebugLines.Add("G604 host pipe hands the buttons to onboard memory.");
             return true;
         }
@@ -1090,18 +988,51 @@ public sealed class G604Module : IDeviceModule
     }
 
     // Stop the listener and put the mouse's own remap table back, so every
-    // button emits natively again. Returns true when requests were queued.
-    private static bool QueueHandBack(State state, ModuleTurn turn)
+    // button emits natively again. Only the replies mark it as done: a lost write
+    // is sent again, and the table is read back once. Returns true when requests
+    // were queued.
+    private static bool QueueHandBack(State state, ModuleTurn turn, bool now = false)
     {
-        if (!state.Features.TryGetValue(FeatureSpy, out var spy) || (state.MapRestored && state.SpyStopped))
+        if (!state.TryIndex(FeatureSpy, out var spy))
             return false;
-        turn.Requests.Add(Hidpp.Request("spy-stop", state.DeviceIndex, spy, 2, [], "stop button spy"));
-        turn.Requests.Add(Hidpp.Request("spy-map-restore", state.DeviceIndex, spy, 4, RestoreMap(state), "give the buttons back to the mouse"));
+        if (state.MapRestored && state.SpyStopped)
+        {
+            if (state.MapChecked || state.MapChecks >= 3)
+                return false;
+            state.MapChecks++;
+            turn.Requests.Add(Hidpp.Request("spy-map-verify", state.DeviceIndex, spy, 3, [], "check the buttons are back", HandBackTimeoutMs));
+            return true;
+        }
+
+        // A mouse that does not answer must not hold up everything else.
+        if (!now && Environment.TickCount64 < state.HandBackRetryAt)
+            return false;
+        state.HandBackAttempts++;
+        state.HandBackRetryAt = state.HandBackAttempts >= 3 ? Environment.TickCount64 + RetryPauseMs : 0;
+        state.MapChecked = false;
+        turn.Requests.Add(Hidpp.Request("spy-stop", state.DeviceIndex, spy, 2, [], "stop button spy", HandBackTimeoutMs));
+        turn.Requests.Add(Hidpp.Request("spy-map-restore", state.DeviceIndex, spy, 4, RestoreMap(state), "give the buttons back to the mouse", HandBackTimeoutMs));
         state.SpyStarted = false;
-        state.SpyStopped = true;
+        state.SpyStopped = false;
         state.SpyMapHex = "";
-        state.MapRestored = true;
+        state.MapRestored = false;
         return true;
+    }
+
+    private static void QueueNativeWheel(State state, ModuleTurn turn)
+    {
+        if (!state.TryIndex(FeatureWheel, out var wheel))
+            return;
+        if (state.WheelWanted != 0)
+        {
+            state.WheelWanted = 0;
+            state.WheelSettled = false;
+        }
+
+        if (state.WheelSettled)
+            return;
+        turn.Requests.Add(Hidpp.Request("wheel-mode-set", state.DeviceIndex, wheel, 2, [0x00], "set wheel to native scrolling", HandBackTimeoutMs));
+        turn.Requests.Add(Hidpp.Request("wheel-mode", state.DeviceIndex, wheel, 1, [], "read wheel mode", HandBackTimeoutMs));
     }
 
     private static byte[] RestoreMap(State state) =>
@@ -1120,51 +1051,43 @@ public sealed class G604Module : IDeviceModule
     // In software mode the mouse can silently fall back to onboard mode (idle
     // sleep, link drop) without the receiver telling this collection. Read the
     // profile mode and the remap table now and then; a mismatch re-arms.
-    private static bool VerifySoftware(State state, ModuleTurn turn)
+    private static void VerifySoftware(State state, ModuleTurn turn)
     {
-        if (state.Phase != "poll" || !Listening(state) || Environment.TickCount64 < state.VerifyAt)
-            return false;
+        if (!Listening(state) || !state.TryIndex(FeatureSpy, out var spy) || Environment.TickCount64 < state.VerifyAt)
+            return;
         state.VerifyAt = Environment.TickCount64 + 5000;
-        if (!state.Features.TryGetValue(FeatureSpy, out var spy))
-            return false;
-        if (state.Features.TryGetValue(FeatureOnboard, out var mode))
+        if (state.TryIndex(FeatureOnboard, out var mode))
             turn.Requests.Add(Hidpp.Request("onboard-mode", state.DeviceIndex, mode, 2, [], "check onboard mode", 800));
         turn.Requests.Add(Hidpp.Request("spy-map-check", state.DeviceIndex, spy, 3, [], "check button spy map", 800));
         // The spy has no state read, and the mouse can stop reporting with the map
         // intact (seen while a game was in front). Starting it again is harmless.
         turn.Requests.Add(Hidpp.Request("spy-start", state.DeviceIndex, spy, 1, [], "keep button spy running", 800));
-        if (state.WheelSettled && state.Features.TryGetValue(FeatureWheel, out var wheel))
+        if (state.WheelSettled && state.TryIndex(FeatureWheel, out var wheel))
             turn.Requests.Add(Hidpp.Request("wheel-mode", state.DeviceIndex, wheel, 1, [], "check wheel mode", 800));
-        return true;
+        // The shown rate is what the mouse has, and energy saving acts on it.
+        if (state.TryIndex(FeatureRate, out var rate))
+            turn.Requests.Add(Hidpp.Request("rate-now", state.DeviceIndex, rate, 1, [], "check report rate", 800));
     }
 
     // A dry read of this G604 returned the firmware from HID++ 0x0003 function 1
     // (entity 0): prefix, major, minor, build. Function 2 is rejected. Function 1
     // is asked first; function 2 remains for the older layout.
     // HID++ 0x8060 function 1 is the live report rate on /mouse/{id}/report_rate.
-    private static ProtocolRequest? ReadDeviceFacts(State state)
+    private static void ReadDeviceFacts(State state, ModuleTurn turn)
     {
-        if (string.IsNullOrEmpty(state.Firmware) && state.FirmwareTries < 6)
+        if (string.IsNullOrEmpty(state.Firmware) && state.FirmwareTries < 6 && state.TryIndex(FeatureDeviceInfo, out var info))
         {
-            if (!state.Features.TryGetValue(FeatureDeviceInfo, out var info) || info == 0)
-            {
-                state.FirmwareTries++;
-                return Hidpp.Request("fw-index", state.DeviceIndex, 0x00, 0, [0x00, 0x03], "firmware feature");
-            }
-
             var function = (byte)(state.FirmwareTries % 2 == 0 ? 1 : 2);
             state.FirmwareTries++;
-            return Hidpp.Request("firmware", state.DeviceIndex, info, function, [0x00], "read firmware");
+            turn.Requests.Add(Hidpp.Request("firmware", state.DeviceIndex, info, function, [0x00], "read firmware"));
         }
 
-        if (string.IsNullOrEmpty(state.ReportRateMs) && state.RateReads < 3
-            && state.Features.TryGetValue(FeatureRate, out var rate))
+        if (string.IsNullOrEmpty(state.ReportRateMs) && state.RateReads < 3 && state.TryIndex(FeatureRate, out var rate)
+            && !turn.Requests.Any(request => request.Id == "rate-now"))
         {
             state.RateReads++;
-            return Hidpp.Request("rate-now", state.DeviceIndex, rate, 1, [], "read report rate");
+            turn.Requests.Add(Hidpp.Request("rate-now", state.DeviceIndex, rate, 1, [], "read report rate"));
         }
-
-        return null;
     }
 
     private static string? FormatFirmware(ReadOnlySpan<byte> payload)
@@ -1194,32 +1117,18 @@ public sealed class G604Module : IDeviceModule
         return text.Length == 3 && text.All(char.IsLetterOrDigit) ? text : null;
     }
 
-    private static ProtocolRequest? Live(State state)
+    private static void ReadBattery(State state, ModuleTurn turn)
     {
-        if (state.Phase == "ping")
-            return null;
-        if (state.Features.TryGetValue(FeatureBattery, out var battery) && battery != 0 && Environment.TickCount64 >= state.BatteryNextAt)
-        {
-            state.BatteryNextAt = Environment.TickCount64 + 60000;
-            return Hidpp.Request("battery", state.DeviceIndex, battery, 0, [], "battery", 800);
-        }
-
-        return null;
-    }
-
-    private static void NoteEarlyMiss(State state, string id)
-    {
-        if (id == "spy-index")
-            state.EarlySpyIndex = true;
-        else if (id == "battery-index")
-            state.EarlyBatteryIndex = true;
+        if (Environment.TickCount64 < state.BatteryNextAt || !state.TryIndex(FeatureBattery, out var battery))
+            return;
+        state.BatteryNextAt = Environment.TickCount64 + 60000;
+        turn.Requests.Add(Hidpp.Request("battery", state.DeviceIndex, battery, 0, [], "battery", 800));
     }
 
     // ----- snapshot ------------------------------------------------------------------
 
     private void Publish(State state, ModuleContext context, DeviceSnapshot snapshot)
     {
-        snapshot.Values["featureCount"] = state.Features.Count.ToString();
         snapshot.Values["profileFormat"] = state.ProfileFormat.ToString();
         snapshot.Values["sectorCount"] = state.SectorCount.ToString();
         snapshot.Values["sectorSize"] = state.SectorSize.ToString();
@@ -1247,23 +1156,27 @@ public sealed class G604Module : IDeviceModule
         PublishMouseRate(state, snapshot);
         if (!string.IsNullOrWhiteSpace(state.RateList))
             snapshot.Values["rateList"] = state.RateList;
-        if (state.Features.TryGetValue(FeatureSpy, out var spyIndex))
+        if (state.TryIndex(FeatureSpy, out var spyIndex))
             snapshot.Values["spyIndex"] = spyIndex.ToString();
         snapshot.Values["phase"] = state.Phase;
-        snapshot.Values["hidQuiet"] = Environment.TickCount64 < state.HidQuietUntil ? "yes" : "no";
+        // Nothing is left to set up: the hub may poll slowly now.
+        var wheelDone = state.WheelSettled || !state.TryIndex(FeatureWheel, out _);
+        snapshot.Values["settled"] = wheelDone && (Listening(state) || (state.OnboardMode == ModeOnboard && state.MapRestored)) ? "yes" : "no";
+        if (state.TryIndex(FeatureLink, out var linkIndex))
+            snapshot.Values["linkFeature"] = linkIndex.ToString();
         // Diagnostics surfaced into the periodic "Macro watch" log so the real
         // steady-state of the wheel and the listener map is observable even when
         // request responses are drained on a paused pass.
         snapshot.Values["wheelNative"] = state.WheelSettled ? "settled" : "pending";
-        snapshot.Values["wheelIndex"] = state.Features.TryGetValue(FeatureWheel, out var wheelIdx) ? "0x" + wheelIdx.ToString("X2") : "?";
-        if (state.Features.ContainsKey(FeatureWheel))
+        snapshot.Values["wheelIndex"] = state.TryIndex(FeatureWheel, out var wheelIdx) ? "0x" + wheelIdx.ToString("X2") : "?";
+        if (wheelIdx != 0)
             snapshot.Values["wheelFeature"] = wheelIdx.ToString();
         snapshot.Values["wheelMode"] = state.WheelModeByte < 0 ? "?" : "0x" + state.WheelModeByte.ToString("X2");
         snapshot.Values["spyMapOk"] = state.SpyMapHex.Equals(G604Controls.DivertMapHex(), StringComparison.OrdinalIgnoreCase) ? "yes" : "no";
         snapshot.Values["spyMap"] = string.IsNullOrEmpty(state.SpyMapHex) ? "(none)" : state.SpyMapHex;
         snapshot.Values["dumpComplete"] = state.DumpComplete ? "yes" : "no";
         snapshot.Values["dumpDiag"] = "fmt=" + state.ProfileFormat + " info=" + state.InfoFails
-            + " onboardIdx=" + (state.Features.TryGetValue(FeatureOnboard, out var obIdx) ? "0x" + obIdx.ToString("X2") : "?")
+            + " onboardIdx=" + (state.TryIndex(FeatureOnboard, out var obIdx) ? "0x" + obIdx.ToString("X2") : "?")
             + " sec=" + state.DumpSector + "/" + state.SectorCount + " off=" + state.DumpOffset + "/" + state.SectorSize
             + " sectors=" + state.SectorHex.Count + " crc=" + (state.CrcVerified ? "ok" : "no");
         PublishOnboardSlots(state, snapshot);
@@ -1446,9 +1359,6 @@ public sealed class G604Module : IDeviceModule
     {
         public string Phase { get; set; } = "ping";
         public byte DeviceIndex { get; set; } = 0xFF;
-        public byte FeatureSetIndex { get; set; }
-        public int FeatureCount { get; set; }
-        public int FeatureCursor { get; set; }
         public Dictionary<int, byte> Features { get; set; } = [];
 
         public int ProfileFormat { get; set; } = -1;
@@ -1479,8 +1389,6 @@ public sealed class G604Module : IDeviceModule
         public int WheelModeByte { get; set; } = -1;
 
         public bool IdentityConfirmed { get; set; }
-        public bool EarlySpyIndex { get; set; }
-        public bool EarlyBatteryIndex { get; set; }
 
         public long BatteryNextAt { get; set; }
         public int? BatteryPercent { get; set; }
@@ -1499,16 +1407,18 @@ public sealed class G604Module : IDeviceModule
         public string ReportRateMs { get; set; } = "";
         public int RateReads { get; set; }
         public string RateList { get; set; } = "";
-        public bool RateRejected { get; set; }
+        public int RateAttempts { get; set; }
+        public long RateRetryAt { get; set; }
         public int LastWantedRate { get; set; }
 
         public int OnboardMode { get; set; }
-        public int HostModeAttempts { get; set; }
-        public int ActiveProfileIndex { get; set; }
+        public int ArmAttempts { get; set; }
+        public long ArmRetryAt { get; set; }
+        public int LookupTries { get; set; }
+        public long LookupRetryAt { get; set; }
 
         public bool SpyStarted { get; set; }
         public bool SpyStopped { get; set; }
-        public bool SpyMapVerified { get; set; }
         public string SpyMapHex { get; set; } = "";
         public bool WheelSettled { get; set; }
         public int WheelWanted { get; set; } = -1;
@@ -1518,18 +1428,17 @@ public sealed class G604Module : IDeviceModule
         public long PingNextAt { get; set; }
         public long VerifyAt { get; set; }
         public string FactoryMapHex { get; set; } = "";
-        public int FactoryReads { get; set; }
         public bool MapRestored { get; set; }
+        public bool MapChecked { get; set; }
+        public int MapChecks { get; set; }
+        public int HandBackAttempts { get; set; }
+        public long HandBackRetryAt { get; set; }
         public int WheelAttempts { get; set; }
-        public int WheelIndexTries { get; set; }
-        public string SpyMapPending { get; set; } = "";
         public int SpyMask { get; set; }
 
         public string MacroPending { get; set; } = "";
         public string PendingSectorHex { get; set; } = "";
         public int PendingSectorIndex { get; set; }
-        public long MacroRetryAt { get; set; }
-        public long HidQuietUntil { get; set; }
 
         public List<string> Pressed { get; set; } = [];
         public List<string> Released { get; set; } = [];
@@ -1551,7 +1460,6 @@ public sealed class G604Module : IDeviceModule
             state.MacroPending ??= "";
             state.PendingSectorHex ??= "";
             state.SpyMapHex ??= "";
-            state.SpyMapPending ??= "";
             state.FactoryMapHex ??= "";
             if (state.FirmwareFn != 1)
             {
@@ -1562,6 +1470,9 @@ public sealed class G604Module : IDeviceModule
 
             return state;
         }
+
+        public bool TryIndex(int feature, out byte index) =>
+            Features.TryGetValue(feature, out index) && index != 0;
 
         public string Save() => JsonSerializer.Serialize(this, HubJson.Options);
     }

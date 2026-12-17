@@ -101,11 +101,10 @@ public sealed class DdcWorker : ICodeShellWorker
             foreach (var item in get.EnumerateArray())
             {
                 var code = (byte)item.GetInt32();
-                if (opened.TryGet(code, out var current, out var maximum, attempts: 2))
-                {
-                    values[code.ToString()] = current;
-                    maximums[code.ToString()] = maximum;
-                }
+                if (!opened.TryGet(code, out var current, out var maximum, attempts: 1))
+                    break;
+                values[code.ToString()] = current;
+                maximums[code.ToString()] = maximum;
             }
         }
 

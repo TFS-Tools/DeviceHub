@@ -7,26 +7,6 @@ using Microsoft.Win32;
 
 namespace DeviceHub.Core;
 
-public sealed class MacroStep
-{
-    public string Op { get; set; } = "";
-    public int Vk { get; set; }
-    public bool Down { get; set; } = true;
-    public int Ms { get; set; }
-    public string Button { get; set; } = "";
-    // Numpad Enter shares VK_RETURN with the main Enter key. Ext marks the numpad key.
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool Ext { get; set; }
-}
-
-public sealed class HostMacro
-{
-    public string Id { get; set; } = "";
-    public string Name { get; set; } = "";
-    public string Repeat { get; set; } = "once";
-    public List<MacroStep> Steps { get; set; } = [];
-}
-
 public static class HostMacros
 {
     public const string SettingsKey = "macros";
@@ -1725,80 +1705,6 @@ internal static class PropertyKeys
 
 [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
 internal sealed class PolicyConfigClient { }
-
-public static class CorsairOutputEffects
-{
-    public const string LocalEffect = "{a68deea6-139a-42eb-b487-f766e45f28bb}";
-    public const string GlobalEffect = "{4f4a5efd-6d2d-4745-b3d5-5de0a5377ef7}";
-
-    private static bool _setupAttempted;
-
-    public static bool Ensure(string endpointId, out string? note)
-    {
-        note = null;
-        if (Attached(endpointId))
-            return true;
-        if (_setupAttempted)
-        {
-            note = "Corsair effects were not attached";
-            return false;
-        }
-
-        _setupAttempted = true;
-        if (!File.Exists(Path.Combine(Environment.SystemDirectory, "CorsairGamingAudioPO64.dll")))
-        {
-            note = "Corsair effects are not installed";
-            return false;
-        }
-
-        var script = Path.Combine(AppContext.BaseDirectory, "scripts", "Enable-CorsairOutputEffects.ps1");
-        if (!File.Exists(script))
-        {
-            note = "Corsair effects setup script is missing";
-            return false;
-        }
-
-        if (!HostService.TryRunScript("Enable-CorsairOutputEffects.ps1", null, out var error))
-        {
-            Serilog.Log.Information("Corsair Audio Output Effects were not configured for {Id}: {Error}", endpointId, error);
-            note = string.IsNullOrWhiteSpace(error) ? "Corsair effects setup was declined" : error;
-            return false;
-        }
-
-        if (Attached(endpointId))
-            return true;
-        note = "Corsair effects were not attached";
-        return false;
-    }
-
-    public static bool Attached(string endpointId)
-    {
-        var guid = EndpointGuid(endpointId);
-        if (guid is null)
-            return false;
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{guid}\FxProperties");
-            if (key is null)
-                return false;
-            var local = key.GetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1") as string;
-            var global = key.GetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},2") as string;
-            return string.Equals(local, LocalEffect, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(global, GlobalEffect, StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception ex)
-        {
-            Serilog.Log.Debug(ex, "Corsair effect registration could not be read for {Id}", endpointId);
-            return false;
-        }
-    }
-
-    private static string? EndpointGuid(string endpointId)
-    {
-        var match = Regex.Match(endpointId, @"\.\{([0-9a-fA-F-]{36})\}$");
-        return match.Success ? "{" + match.Groups[1].Value + "}" : null;
-    }
-}
 
 public static class HeadsetMixFormat
 {

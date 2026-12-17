@@ -175,55 +175,48 @@ public static class ProfileLibrary
     }
 }
 
-public sealed record VendorConflict(string Product, string ImageName, int Pid, string Manufacturer);
+public sealed record VendorConflict(string Product, string ImageName, int Pid, string Manufacturer, string ModuleId = "", string Effect = "")
+{
+    public bool Concerns(DeviceRecord record) => ModuleId.Length > 0
+        ? record.ModuleId.Equals(ModuleId, StringComparison.OrdinalIgnoreCase)
+        : record.Manufacturer.Equals(Manufacturer, StringComparison.OrdinalIgnoreCase);
+}
 
 public sealed record RunningImage(string ImageName, int Pid);
 
 public static class ManufacturerWatch
 {
-    public static readonly VendorProcessName[] BuiltIn =
-    [
-        new() { Product = "Logitech G HUB", ImageName = "lghub.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech G HUB", ImageName = "lghub_agent.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech G HUB", ImageName = "lghub_system_tray.exe", Manufacturer = "Logitech", BlocksDeviceAccess = false },
-        new() { Product = "Logitech G HUB", ImageName = "lghub_software_manager.exe", Manufacturer = "Logitech", BlocksDeviceAccess = false },
-        new() { Product = "Logitech G HUB", ImageName = "logi_crashpad_handler.exe", Manufacturer = "Logitech", BlocksDeviceAccess = false },
-        new() { Product = "Logi Options+", ImageName = "logioptionsplus.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logi Options+", ImageName = "logioptionsplus_agent.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech Gaming Software", ImageName = "LCore.exe", Manufacturer = "Logitech" },
-        new() { Product = "Logitech Gaming Software", ImageName = "LGS.exe", Manufacturer = "Logitech" },
-        new() { Product = "Corsair iCUE", ImageName = "iCUE.exe", Manufacturer = "Corsair" },
-        new() { Product = "Corsair iCUE", ImageName = "Corsair.Service.exe", Manufacturer = "Corsair" },
-        new() { Product = "Logitech G HUB updater", ImageName = "lghub_updater.exe", Manufacturer = "Logitech", BlocksDeviceAccess = false },
-        new() { Product = "Logi Options+ updater", ImageName = "logioptionsplus_updater.exe", Manufacturer = "Logitech", BlocksDeviceAccess = false },
-    ];
-
-    public static bool ManufacturerIsRelevant(string manufacturer, IEnumerable<DeviceRecord> records, ISet<string> connectedInstanceIds)
-    {
-        return records.Any(record =>
-            record.Manufacturer.Equals(manufacturer, StringComparison.OrdinalIgnoreCase)
-            && record.Enabled);
-    }
+    // One maker can have several modules: a fan program must not disturb a monitor.
+    public static IEnumerable<VendorProcessName> Owned(string moduleId, IEnumerable<VendorProcessName> names) =>
+        names.Select(item => new VendorProcessName
+        {
+            Product = item.Product,
+            ImageName = item.ImageName,
+            BlocksDeviceAccess = item.BlocksDeviceAccess,
+            Manufacturer = item.Manufacturer,
+            Effect = item.Effect,
+            ModuleId = moduleId,
+        });
 
     public static List<VendorConflict> EvaluateScoped(
         IEnumerable<RunningImage> running,
         IEnumerable<DeviceRecord> records,
-        ISet<string> connectedInstanceIds,
-        IEnumerable<VendorProcessName> extra)
+        IEnumerable<VendorProcessName> programs)
     {
-        var table = BuiltIn.Concat(extra);
+        var tables = programs.GroupBy(entry => entry.ModuleId, StringComparer.OrdinalIgnoreCase).ToList();
         var conflicts = new List<VendorConflict>();
         foreach (var image in running)
         {
-            var match = table.FirstOrDefault(entry => ImageMatches(entry, image.ImageName))
-                ?? LgHubFallback(image.ImageName);
-            if (match is null)
-                continue;
-            if (!match.BlocksDeviceAccess)
-                continue;
-            if (!ManufacturerIsRelevant(match.Manufacturer, records, connectedInstanceIds))
-                continue;
-            conflicts.Add(new VendorConflict(match.Product, match.ImageName, image.Pid, match.Manufacturer));
+            // Two modules can name the same program. Each decides for its own devices,
+            // and the first entry that fits counts.
+            foreach (var table in tables)
+            {
+                if (table.FirstOrDefault(entry => ImageMatches(entry, image.ImageName)) is not { BlocksDeviceAccess: true } match)
+                    continue;
+                var conflict = new VendorConflict(match.Product, Normalize(image.ImageName), image.Pid, match.Manufacturer, match.ModuleId, match.Effect);
+                if (records.Any(record => record.Enabled && conflict.Concerns(record)))
+                    conflicts.Add(conflict);
+            }
         }
 
         return conflicts;
@@ -235,26 +228,7 @@ public static class ManufacturerWatch
         return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
     }
 
-    private static bool ImageMatches(VendorProcessName entry, string running)
-    {
-        var listed = Normalize(entry.ImageName);
-        var name = Normalize(running);
-        return listed.Equals(name, StringComparison.OrdinalIgnoreCase)
-            || Path.GetFileNameWithoutExtension(listed).Equals(Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static VendorProcessName? LgHubFallback(string running)
-    {
-        var name = Normalize(running);
-        if (!name.StartsWith("lghub", StringComparison.OrdinalIgnoreCase)
-            && !name.StartsWith("lcore", StringComparison.OrdinalIgnoreCase))
-            return null;
-        if (name.Contains("updater", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("tray", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("crashpad", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("software_manager", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("sso", StringComparison.OrdinalIgnoreCase))
-            return null;
-        return new VendorProcessName { Product = "Logitech G HUB", ImageName = name, Manufacturer = "Logitech" };
-    }
+    // A star stands for any text.
+    private static bool ImageMatches(VendorProcessName entry, string running) =>
+        System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(Normalize(entry.ImageName), Normalize(running), ignoreCase: true);
 }
