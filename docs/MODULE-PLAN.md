@@ -16,6 +16,7 @@ Status: done on 2026-12-16, except for the open points below. Sections 1 to 6 ar
 | Device access of cooler, graphics card, monitor, headset, mouse, PC in the modules | Done. Cooler and graphics card not tried on the device, their modules were off |
 | Elevated code only from signed packages | Done. Files next to DeviceHub are trusted because of their folder |
 | Installed modules are found again after a restart, checked each time | Done |
+| One program instead of four (App, ModuleHost, SystemHost, CodeShell) | Done: modules and the admin calls run inside DeviceHub. The DeviceHub Service (LocalSystem, in Program Files) starts DeviceHub with administrator rights, starts it again after a crash and gives the GPU fans back. Only the 32-bit cooler helper stays a separate process |
 | Graphics card light without the Aura library of ASUS | Done (`LightChip.cs`): straight to the ENE chip through the NVIDIA driver, only on board 89D7 with chip AUMA0-E6K5-1107 |
 | Test against new device names in App and Core | Done, allowed number is 0 (`ModuleLayoutTests`) |
 

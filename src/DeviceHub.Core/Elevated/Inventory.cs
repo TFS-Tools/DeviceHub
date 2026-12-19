@@ -5,7 +5,7 @@ using System.Text.Json;
 using LibreHardwareMonitor.Hardware;
 using Microsoft.Win32;
 
-namespace DeviceHub.SystemHost;
+namespace DeviceHub.Core;
 
 internal static class Inventory
 {
@@ -179,19 +179,14 @@ internal static class Inventory
         var rows = WmiRows("Win32_VideoController", "Name", "PNPDeviceID", "AdapterRAM")
             .Where(row => First(row, "Name") is { } name && !name.Contains("Basic Display", StringComparison.OrdinalIgnoreCase))
             .ToList();
-        var discrete = rows.FirstOrDefault(row => First(row, "Name") is { } name
-            && (name.Contains("GeForce", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("Radeon RX", StringComparison.OrdinalIgnoreCase)
-                || name.Contains("Arc ", StringComparison.OrdinalIgnoreCase)));
-        if (discrete is not null)
-            return discrete;
+        // A graphics chip in the processor calls itself "... Graphics".
         return rows.FirstOrDefault(row => First(row, "Name") is { } name && !name.Contains("Graphics", StringComparison.OrdinalIgnoreCase))
             ?? rows.FirstOrDefault();
     }
 
     private static IHardware? MatchGpu(IList<IHardware> hardware, string? name)
     {
-        var gpus = Walk(hardware).Where(item => item.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel).ToList();
+        var gpus = Walk(hardware).Where(item => item.HardwareType.ToString().StartsWith("Gpu", StringComparison.Ordinal)).ToList();
         if (!string.IsNullOrWhiteSpace(name))
         {
             var named = gpus.FirstOrDefault(item =>
@@ -201,7 +196,7 @@ internal static class Inventory
                 return named;
         }
 
-        return gpus.FirstOrDefault(item => item.HardwareType == HardwareType.GpuNvidia) ?? gpus.FirstOrDefault();
+        return gpus.FirstOrDefault(item => !item.Name.Contains("Graphics", StringComparison.OrdinalIgnoreCase)) ?? gpus.FirstOrDefault();
     }
 
     private static double? GpuMemoryGb(IHardware gpu)

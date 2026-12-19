@@ -351,62 +351,6 @@ public class FanSafetyTests
         Assert.Equal(20, cooler.FanAt(50));
     }
 
-    // ----- connections to the helpers
-
-    [Fact]
-    public async Task OneMissedConnectionDoesNotDisableTheElevatedHelper()
-    {
-        var old = HostService.PipeName;
-        HostService.PipeName = "DeviceHub.Test." + Guid.NewGuid().ToString("N");
-        try
-        {
-            Assert.False(HostService.TrySendWheel(120, false));
-            var answered = Task.Run(AnswerOnce);
-            await Task.Delay(1100);
-            var clock = Stopwatch.StartNew();
-            Assert.True(HostService.Invoke("ping").Ok);
-            Assert.True(clock.ElapsedMilliseconds < 2000, "took " + clock.ElapsedMilliseconds + " ms");
-            await answered;
-        }
-        finally
-        {
-            HostService.PipeName = old;
-        }
-    }
-
-    [Fact]
-    public async Task ABusyHelperIsWaitedFor()
-    {
-        var old = HostService.PipeName;
-        HostService.PipeName = "DeviceHub.Test." + Guid.NewGuid().ToString("N");
-        try
-        {
-            var answered = Task.Run(async () =>
-            {
-                await Task.Delay(900);
-                await AnswerOnce();
-            });
-            Assert.True(HostService.Invoke("ping").Ok);
-            await answered;
-        }
-        finally
-        {
-            HostService.PipeName = old;
-        }
-    }
-
-    private static async Task AnswerOnce()
-    {
-        await using var pipe = new NamedPipeServerStream(HostService.PipeName, PipeDirection.InOut, 1);
-        using var limit = new CancellationTokenSource(15000);
-        await pipe.WaitForConnectionAsync(limit.Token);
-        using var reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
-        await reader.ReadLineAsync(limit.Token);
-        await pipe.WriteAsync(Encoding.UTF8.GetBytes("{\"Ok\":true,\"Body\":\"pong\"}\n"));
-        await pipe.FlushAsync();
-        pipe.WaitForPipeDrain();
-    }
-
     [Fact]
     public async Task AHungCoolerHostIsReplaced()
     {

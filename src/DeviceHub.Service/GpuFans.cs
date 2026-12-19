@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace DeviceHub.SystemHost;
+namespace DeviceHub.Service;
 
 internal static class GpuFans
 {

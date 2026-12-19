@@ -4,12 +4,12 @@ using System.Text;
 using System.Text.Json;
 using DeviceHub.Core;
 using DeviceHub.Modules.AsusTufGpu;
-using DeviceHub.SystemHost;
+using DeviceHub.Service;
 
 namespace DeviceHub.Core.Tests;
 
-// The admin helper gives the graphics card its fans back when the program that set
-// them was killed and can no longer do it itself.
+// The DeviceHub Service gives the graphics card its fans back when DeviceHub was killed
+// and can no longer do it itself.
 [Collection("SystemHost pipe")]
 public sealed class FanGuardTests : IDisposable
 {
@@ -134,17 +134,36 @@ public sealed class FanGuardTests : IDisposable
         Assert.Empty(_log);
     }
 
-    [Theory]
-    [InlineData(false, "gpu.fan.guard auto=False index=1 name=RTX", "write")]
-    [InlineData(true, "write", "gpu.fan.guard auto=True index=1 name=RTX")]
-    public async Task DirectWritesAreRegisteredWithTheHelper(bool auto, string first, string second)
+    // Without the service nobody could give the fans back after a crash.
+    [Fact]
+    public void AFixedSpeedIsNotSetWhileTheServiceIsMissing()
     {
-        var old = HostService.PipeName;
-        HostService.PipeName = "DeviceHub.Test." + Guid.NewGuid().ToString("N");
+        var old = ServiceClient.PipeName;
+        ServiceClient.PipeName = "DeviceHub.Test." + Guid.NewGuid().ToString("N");
+        try
+        {
+            var writes = 0;
+            Assert.Throws<InvalidOperationException>(() => FanHelper.Guarded(false, 0, "RTX", () => ++writes));
+            Assert.Equal(0, writes);
+            Assert.Equal(1, FanHelper.Guarded(true, 0, "RTX", () => ++writes));
+        }
+        finally
+        {
+            ServiceClient.PipeName = old;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "fans.hold index=1 name=RTX", "write")]
+    [InlineData(true, "write", "fans.free index=1 name=RTX")]
+    public async Task DirectWritesAreRegisteredWithTheService(bool auto, string first, string second)
+    {
+        var old = ServiceClient.PipeName;
+        ServiceClient.PipeName = "DeviceHub.Test." + Guid.NewGuid().ToString("N");
         try
         {
             var log = new List<string>();
-            await using var pipe = new NamedPipeServerStream(HostService.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            await using var pipe = new NamedPipeServerStream(ServiceClient.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var helper = Task.Run(async () =>
             {
@@ -153,7 +172,7 @@ public sealed class FanGuardTests : IDisposable
                 using var doc = JsonDocument.Parse((await reader.ReadLineAsync(stop.Token))!);
                 var root = doc.RootElement;
                 lock (log)
-                    log.Add(root.GetProperty("call").GetString() + " auto=" + root.GetProperty("auto").GetBoolean()
+                    log.Add(root.GetProperty("call").GetString()
                         + " index=" + root.GetProperty("index").GetInt32() + " name=" + root.GetProperty("name").GetString());
                 await pipe.WriteAsync(Encoding.UTF8.GetBytes("{\"Ok\":true}\n"), stop.Token);
             });
@@ -169,7 +188,7 @@ public sealed class FanGuardTests : IDisposable
         }
         finally
         {
-            HostService.PipeName = old;
+            ServiceClient.PipeName = old;
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <Using Include="DeviceHub.ModuleSdk" />
@@ -39,9 +39,7 @@
     <Resource Include="Assets\devicehub.ico" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\DeviceHub.ModuleHost\DeviceHub.ModuleHost.csproj" ReferenceOutputAssembly="false" />
-    <ProjectReference Include="..\DeviceHub.CodeShell\DeviceHub.CodeShell.csproj" ReferenceOutputAssembly="false" />
-    <ProjectReference Include="..\DeviceHub.SystemHost\DeviceHub.SystemHost.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\DeviceHub.Service\DeviceHub.Service.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\modules\logitech.g604\DeviceHub.Modules.G604.csproj">
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
@@ -64,30 +62,15 @@
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
   </ItemGroup>
-  <Target Name="CopyCodeShell" AfterTargets="Build">
+  <Target Name="CopyService" AfterTargets="Build">
     <PropertyGroup>
-      <_CodeShellDir>$(MSBuildThisFileDirectory)..\DeviceHub.CodeShell\bin\$(Configuration)\net10.0-windows10.0.19041.0\</_CodeShellDir>
+      <_ServiceDir>$(MSBuildThisFileDirectory)..\DeviceHub.Service\bin\$(Configuration)\net10.0-windows10.0.19041.0\</_ServiceDir>
     </PropertyGroup>
+    <!-- With its subfolders: the Windows versions of its libraries are under runtimes. -->
     <ItemGroup>
-      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.exe" />
-      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.dll" />
-      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.runtimeconfig.json" />
-      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.CodeShell.deps.json" />
-      <_CodeShellFiles Include="$(_CodeShellDir)DeviceHub.ModuleSdk.dll" />
+      <_ServiceFiles Include="$(_ServiceDir)**\*" Exclude="$(_ServiceDir)**\*.pdb" />
     </ItemGroup>
-    <Copy SourceFiles="@(_CodeShellFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
-  </Target>
-  <Target Name="CopySystemHost" AfterTargets="Build">
-    <PropertyGroup>
-      <_SystemHostDir>$(MSBuildThisFileDirectory)..\DeviceHub.SystemHost\bin\$(Configuration)\net10.0-windows10.0.19041.0\</_SystemHostDir>
-    </PropertyGroup>
-    <ItemGroup>
-      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.exe" />
-      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.dll" />
-      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.runtimeconfig.json" />
-      <_SystemHostFiles Include="$(_SystemHostDir)DeviceHub.SystemHost.deps.json" />
-    </ItemGroup>
-    <Copy SourceFiles="@(_SystemHostFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_ServiceFiles)" DestinationFiles="@(_ServiceFiles->'$(TargetDir)%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="CopyUsbXpressHost" AfterTargets="Build">
     <PropertyGroup>
@@ -100,19 +83,6 @@
     </PropertyGroup>
     <Exec Command="&quot;$(_DotNetHost)&quot; publish &quot;$(_UsbHostProj)&quot; -c $(Configuration) --nologo -v q" />
     <Copy SourceFiles="$(_UsbHostPub)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
-  </Target>
-  <Target Name="CopyModuleHost" AfterTargets="Build">
-    <PropertyGroup>
-      <_HostDir>$(MSBuildThisFileDirectory)..\DeviceHub.ModuleHost\bin\$(Configuration)\net10.0-windows10.0.19041.0\</_HostDir>
-    </PropertyGroup>
-    <ItemGroup>
-      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.exe" />
-      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.dll" />
-      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.runtimeconfig.json" />
-      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleHost.deps.json" />
-      <_HostFiles Include="$(_HostDir)DeviceHub.ModuleSdk.dll" />
-    </ItemGroup>
-    <Copy SourceFiles="@(_HostFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="CopyExclusiveModules" AfterTargets="Build">
     <PropertyGroup>

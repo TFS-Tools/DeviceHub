@@ -51,19 +51,18 @@ public sealed class GpuDriver : ModuleDriver
 // killed, the helper gives the fans back to the graphics card.
 public static class FanHelper
 {
-    private static int _unguardedLogged;
-
     public static bool TryApply(bool auto, int duty, int index, string? name, out string error)
     {
         (var ok, _, error) = Hub.Services.Elevated("gpu.fan.set", new { auto, duty, index, name });
         return ok;
     }
 
-    // For fans that are written without the helper.
+    // A fixed speed stays when DeviceHub is killed. So it is set only while the DeviceHub
+    // Service watches DeviceHub and can give the fans back to the card.
     public static T Guarded<T>(bool auto, int index, string? name, Func<T> write)
     {
-        if (!auto && !Guard() && Interlocked.Exchange(ref _unguardedLogged, 1) == 0)
-            Hub.Warning("The elevated helper does not watch the GPU fans. They keep their speed if DeviceHub is killed.");
+        if (!auto && !Guard())
+            throw new InvalidOperationException("The DeviceHub Service does not watch the GPU fans, so DeviceHub does not set them.");
         var result = write();
         if (auto)
             Guard();

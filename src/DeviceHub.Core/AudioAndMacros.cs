@@ -1064,20 +1064,12 @@ public static class SpatialAudioControl
 
     public static void OpenSoundSettings()
     {
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "ms-settings:sound",
-            UseShellExecute = true,
-        });
+        Launch.Open("ms-settings:sound");
     }
 
     public static void OpenDolbyStore()
     {
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-        {
-            FileName = "ms-windows-store://pdp/?PFN=DolbyLaboratories.DolbyAccess_rz1tebttyb220",
-            UseShellExecute = true,
-        });
+        Launch.Open("ms-windows-store://pdp/?PFN=DolbyLaboratories.DolbyAccess_rz1tebttyb220");
     }
 
     public static bool DolbyAccessInstalled()

@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace DeviceHub.SystemHost;
+namespace DeviceHub.Core;
 
 // Elevated windows ignore input injected by the normal-rights app, so the app
 // forwards wheel notches here when one is under the cursor. Wheel only.

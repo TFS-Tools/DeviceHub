@@ -16,7 +16,7 @@ internal sealed class HubServices : IHubServices, IHubDisplay
 
     public (bool Ok, string Body, string Error) Elevated(string call, object? args = null)
     {
-        // Read every second: without a helper it must answer at once.
+        // Read every second: without administrator rights it must answer at once.
         if (call.Equals("system.get", StringComparison.OrdinalIgnoreCase))
             return (true, HostService.ReadInventoryJson(), "");
         var reply = HostService.Invoke(call, args);
@@ -25,7 +25,7 @@ internal sealed class HubServices : IHubServices, IHubDisplay
 
     public bool TryElevated(string call, object? args = null) => HostService.TryCall(call, args);
 
-    public JsonElement? Worker(string moduleId, string body, int timeoutMs) => CodeShellClient.Call(moduleId, body, timeoutMs);
+    public JsonElement? Worker(string moduleId, string body, int timeoutMs) => ShellWorkers.Call(moduleId, body, timeoutMs);
 
     public DisplayState Read(string deviceName) => WindowsDisplay.Read(deviceName);
     public bool SetMode(string deviceName, int width, int height, int refresh) => WindowsDisplay.SetMode(deviceName, width, height, refresh);

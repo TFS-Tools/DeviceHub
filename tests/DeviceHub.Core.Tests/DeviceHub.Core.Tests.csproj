@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
@@ -24,8 +24,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\..\src\DeviceHub.SystemHost\FanGuard.cs" Link="FanGuard.cs" />
-    <Compile Include="..\..\src\DeviceHub.CodeShell\PackageTrust.cs" Link="PackageTrust.cs" />
+    <Compile Include="..\..\src\DeviceHub.Service\FanGuard.cs" Link="FanGuard.cs" />
+    <Compile Include="..\..\src\DeviceHub.Service\KeepAlive.cs" Link="KeepAlive.cs" />
+    <Compile Include="..\..\src\DeviceHub.Service\Callers.cs" Link="Callers.cs" />
+    <Compile Include="..\..\src\DeviceHub.Service\Watched.cs" Link="Watched.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -70,11 +70,36 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        if (e.Args.Contains(ServiceSetup.InstallArgument) || e.Args.Contains(ServiceSetup.RemoveArgument))
+        {
+            Shutdown(e.Args.Contains(ServiceSetup.InstallArgument) ? ServiceSetup.Install(AppContext.BaseDirectory) : ServiceSetup.Remove());
+            return;
+        }
+
         _mutex = SingleInstance.TryAcquire();
         if (_mutex is null)
         {
             Shutdown(0);
             return;
+        }
+
+        // The service starts the copy in its own folder with administrator rights. This
+        // copy ends then, and starts on its own only when the service does not answer.
+        if (!Elevation.IsAdmin && ServiceClient.Installed)
+        {
+            _mutex.Dispose();
+            if (ServiceClient.Start(LaunchedMinimized))
+            {
+                Shutdown(0);
+                return;
+            }
+
+            _mutex = SingleInstance.TryAcquire();
+            if (_mutex is null)
+            {
+                Shutdown(0);
+                return;
+            }
         }
 
         _showEvent = SingleInstance.CreateShowEvent();

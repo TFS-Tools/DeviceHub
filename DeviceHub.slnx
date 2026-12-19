@@ -1,9 +1,8 @@
 <Solution>
   <Project Path="src/DeviceHub.ModuleSdk/DeviceHub.ModuleSdk.csproj" />
   <Project Path="src/DeviceHub.Core/DeviceHub.Core.csproj" />
-  <Project Path="src/DeviceHub.ModuleHost/DeviceHub.ModuleHost.csproj" />
   <Project Path="src/DeviceHub.UsbXpressHost/DeviceHub.UsbXpressHost.csproj" />
-  <Project Path="src/DeviceHub.SystemHost/DeviceHub.SystemHost.csproj" />
+  <Project Path="src/DeviceHub.Service/DeviceHub.Service.csproj" />
   <Project Path="src/DeviceHub.App/DeviceHub.App.csproj" />
   <Project Path="src/modules/logitech.g604/DeviceHub.Modules.G604.csproj" />
   <Project Path="src/modules/corsair.void-pro/DeviceHub.Modules.VoidPro.csproj" />

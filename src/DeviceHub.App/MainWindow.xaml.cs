@@ -3593,7 +3593,7 @@ public partial class MainWindow : Window
         {
             var path = System.IO.Path.Combine(AppContext.BaseDirectory, "modules");
             Directory.CreateDirectory(path);
-            Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
+            Launch.Open(path);
             return Task.CompletedTask;
         }));
         if (!string.IsNullOrWhiteSpace(_hub.HostError))
@@ -3758,6 +3758,7 @@ public partial class MainWindow : Window
     private UIElement SecurityPage()
     {
         var panel = Stack("Security");
+        panel.Children.Add(ServiceSection());
         panel.Children.Add(new TextBlock { Text = "A module you choose to trust still runs as you. It does not receive a HID handle. Unsigned packages stay unloaded unless developer mode is on." });
         panel.Children.Add(Check("Developer mode", _hub.Settings.Security.DeveloperMode, value =>
         {
@@ -3781,6 +3782,41 @@ public partial class MainWindow : Window
             _hub.Save();
             return Task.CompletedTask;
         }));
+        return panel;
+    }
+
+    // Fans, CPU temperature, hardware details and some headset features need administrator
+    // rights. The DeviceHub Service starts DeviceHub with them.
+    private UIElement ServiceSection()
+    {
+        var panel = new StackPanel { Margin = new Thickness(0, 0, 0, 16) };
+        var installed = ServiceClient.Installed;
+        var here = string.Equals(ServiceClient.Folder?.TrimEnd('\\'), AppContext.BaseDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+        var state = Elevation.IsAdmin
+            ? "DeviceHub runs with administrator rights."
+            : installed
+                ? "DeviceHub runs without administrator rights. The DeviceHub Service starts only the copy in " + ServiceClient.Folder + "."
+                : "DeviceHub runs without administrator rights. GPU fans, CPU temperature, hardware details and some headset features are not available.";
+        panel.Children.Add(new TextBlock { Text = "DeviceHub Service", FontWeight = FontWeights.SemiBold });
+        panel.Children.Add(new TextBlock { Text = state + " The service starts DeviceHub with administrator rights and gives the GPU fans back to the card if DeviceHub ends. Installing copies DeviceHub to " + ServiceSetup.Target + ".", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 6) });
+        async Task Run(string argument, string done)
+        {
+            var (ok, message) = await Task.Run(() => ServiceSetup.RunElevated(argument));
+            System.Windows.MessageBox.Show(this, ok ? done : message, "DeviceHub");
+            if (ok && argument == ServiceSetup.InstallArgument && !Elevation.IsAdmin && ServiceClient.Start(App.LaunchedMinimized))
+            {
+                ShutdownHub();
+                System.Windows.Application.Current.Shutdown(0);
+                return;
+            }
+
+            Render();
+        }
+
+        if (!installed || !here)
+            panel.Children.Add(Button(installed ? "Update the service with this copy of DeviceHub" : "Install DeviceHub Service", () => Run(ServiceSetup.InstallArgument, "The DeviceHub Service is installed.")));
+        if (installed)
+            panel.Children.Add(Button("Remove DeviceHub Service", () => Run(ServiceSetup.RemoveArgument, "The DeviceHub Service is removed. DeviceHub runs without administrator rights from its next start.")));
         return panel;
     }
 
@@ -5171,7 +5207,7 @@ public partial class MainWindow : Window
         {
             panel.Children.Add(new TextBlock
             {
-                Text = "Waiting for SystemHost to publish hardware details.",
+                Text = Elevation.IsAdmin ? "Reading the hardware details." : "Hardware details need administrator rights: " + Elevation.Missing,
                 Foreground = ThemeBrush("Muted"),
             });
             return;
@@ -5930,7 +5966,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                Process.Start(new ProcessStartInfo { FileName = file, UseShellExecute = true });
+                Launch.Open(file);
                 ShowApply(ApplyResult.Applied(device.Record.Nickname, ["opened " + file]));
             }
             catch (Exception ex)

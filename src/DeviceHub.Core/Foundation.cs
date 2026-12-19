@@ -219,25 +219,54 @@ public static class SingleInstance
 
     public static Mutex? TryAcquire()
     {
-        var mutex = new Mutex(false, MutexName, out var created);
+        Mutex mutex;
+        bool created;
+        try
+        {
+            mutex = new Mutex(false, MutexName, out created);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // DeviceHub already runs with administrator rights.
+            Show();
+            return null;
+        }
+
         if (created)
             return mutex;
+        Show();
+        mutex.Dispose();
+        return null;
+    }
+
+    private static void Show()
+    {
 
         try
         {
             using var ev = EventWaitHandle.OpenExisting(ShowEventName);
             ev.Set();
         }
-        catch (WaitHandleCannotBeOpenedException)
+        catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or UnauthorizedAccessException)
         {
         }
-
-        mutex.Dispose();
-        return null;
     }
 
-    public static EventWaitHandle CreateShowEvent() =>
-        new(false, EventResetMode.AutoReset, ShowEventName);
+    // A copy without administrator rights may wake one with them: the label lets it.
+    public static EventWaitHandle CreateShowEvent()
+    {
+        try
+        {
+            var security = new System.Security.AccessControl.EventWaitHandleSecurity();
+            var user = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+            security.SetSecurityDescriptorSddlForm("D:(A;;0x1F0003;;;" + user + ")(A;;0x1F0003;;;SY)S:(ML;;NW;;;ME)");
+            return System.Threading.EventWaitHandleAcl.Create(false, EventResetMode.AutoReset, ShowEventName, out _, security);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or ArgumentException or IOException)
+        {
+            return new(false, EventResetMode.AutoReset, ShowEventName);
+        }
+    }
 }
 
 public sealed class LoggingSettings

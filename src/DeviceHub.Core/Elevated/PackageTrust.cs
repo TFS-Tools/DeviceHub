@@ -4,7 +4,7 @@ using System.Text.Json;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Crypto.Signers;
 
-namespace DeviceHub.CodeShell;
+namespace DeviceHub.Core;
 
 // This process runs as administrator, and any program of the user can write into the
 // folder of installed modules. So a module from there only runs here when its package

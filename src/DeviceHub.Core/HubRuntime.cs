@@ -93,8 +93,6 @@ public sealed partial class HubRuntime : IAsyncDisposable
     private Task? _loop;
     private Task? _vendorWatch;
     private Task? _helperWatch;
-    private readonly HelperNeed _helperNeed = new();
-    private long _shellNeeded;
     private readonly HashSet<string> _shellLoaded = new(StringComparer.OrdinalIgnoreCase);
     private readonly HeadsetButtons _headsetButtons = new();
     private LiveDevice? _scrollHoldDevice;
@@ -134,7 +132,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         StartupRegistration.Apply(Settings.General.StartWithWindows, Settings.General.StartMinimized);
         _modules = new ModuleSupervisor();
         await _modules.StartAsync(Settings.Security, _stop.Token).ConfigureAwait(false);
-        // Before the first poll, so the devices do not wait for their helpers one by one.
+        // Before the first poll, so the devices do not wait for their background code.
         var enabled = Settings.Devices.Where(item => item.Enabled && !IsUserIgnored(item.InstanceId)).Select(item => item.ModuleId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         ManageHelpers(_modules.Modules.Where(item => enabled.Contains(item.ModuleId)).ToList());
         _helperWatch = Task.Run(() => WatchHelpers(_stop.Token));
@@ -143,7 +141,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
         Serilog.Log.Information("DeviceHub runtime started.");
     }
 
-    // The elevated helpers run for the modules that are on, and only as long.
+    // The background code of the modules that are on.
     private async Task WatchHelpers(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
@@ -155,7 +153,7 @@ public sealed partial class HubRuntime : IAsyncDisposable
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                Serilog.Log.Warning(ex, "The elevated helpers were not checked.");
+                Serilog.Log.Warning(ex, "The background code of the modules was not checked.");
             }
             catch (OperationCanceledException)
             {
@@ -166,32 +164,13 @@ public sealed partial class HubRuntime : IAsyncDisposable
 
     private void ManageHelpers(IReadOnlyCollection<LoadedModule> active)
     {
-        var now = Environment.TickCount64;
-        switch (_helperNeed.Next(active, HostService.IsAlive(), HostService.LastUse, now))
-        {
-            case HelperStep.Start:
-                HostService.EnsureRunning();
-                break;
-            case HelperStep.Stop:
-                HostService.Stop();
-                break;
-        }
-
-        // The code shell starts empty and gets the background code of active modules only.
         var workers = active.Where(module => !string.IsNullOrWhiteSpace(module.Caps().ShellWorker)).ToList();
-        if (workers.Count > 0)
+        foreach (var module in workers.Where(module => _shellLoaded.Add(module.ModuleId)))
+            ShellWorkers.Load(module.ModuleId, module.AssemblyPath, module.Caps().ShellWorker);
+        foreach (var gone in _shellLoaded.Where(id => workers.All(module => !module.ModuleId.Equals(id, StringComparison.OrdinalIgnoreCase))).ToList())
         {
-            _shellNeeded = now;
-            // Tried again only while the helper runs. Without it, every try would ask the
-            // user for permission.
-            foreach (var module in workers.Where(module => _shellLoaded.Add(module.ModuleId) || (!CodeShellClient.Has(module.ModuleId) && HostService.IsAlive())))
-                CodeShellClient.Load(module.ModuleId, module.AssemblyPath, module.Caps().ShellWorker);
-        }
-        else if (_shellNeeded != 0 && now - _shellNeeded > 60_000)
-        {
-            _shellNeeded = 0;
-            _shellLoaded.Clear();
-            CodeShellClient.Stop();
+            _shellLoaded.Remove(gone);
+            ShellWorkers.Drop(gone);
         }
     }
 

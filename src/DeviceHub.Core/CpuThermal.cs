@@ -105,7 +105,6 @@ public static class CpuThermal
         {
         }
 
-        HostService.EnsureRunning();
         return null;
     }
 

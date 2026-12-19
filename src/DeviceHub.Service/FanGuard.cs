@@ -1,6 +1,6 @@
 using System.Diagnostics;
 
-namespace DeviceHub.SystemHost;
+namespace DeviceHub.Service;
 
 // Fans stay at a fixed speed until someone changes it, even when the program that
 // chose it is gone. This remembers who set them and gives them back to the graphics

@@ -17,7 +17,7 @@ public static class ModuleParts
     {
         try
         {
-            return Assembly.LoadFrom(module.AssemblyPath).GetManifestResourceStream(name);
+            return ModuleAssemblies.Get(module.AssemblyPath).GetManifestResourceStream(name);
         }
         catch (Exception ex) when (ex is IOException or BadImageFormatException or ArgumentException)
         {
@@ -35,7 +35,7 @@ public static class ModuleParts
             Type?[] types;
             try
             {
-                types = Assembly.LoadFrom(module.AssemblyPath).GetTypes();
+                types = ModuleAssemblies.Get(module.AssemblyPath).GetTypes();
             }
             catch (ReflectionTypeLoadException ex)
             {
